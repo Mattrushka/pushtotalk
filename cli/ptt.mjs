@@ -119,7 +119,7 @@ async function deviceLogin(cfg) {
   delete next.token;
   saveConfig(next);
   console.log(green(`Logged in as ${viewer.login}. Session saved to ${CONFIG_FILE}`));
-  console.log(dim(`Chat repos must have the pushtotalk app installed: https://github.com/apps/${GITHUB_APP.slug}/installations/new`));
+  console.log(dim(`Chat repos must have the ${GITHUB_APP.slug} app installed: https://github.com/apps/${GITHUB_APP.slug}/installations/new`));
 }
 
 async function me(cfg, gh) {

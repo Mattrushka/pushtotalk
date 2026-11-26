@@ -159,7 +159,7 @@ export const TOKEN_HINT_COLLABORATOR =
 
 const appInstallUrl = (api) => `https://github.com/apps/${api.app.slug}/installations/new`;
 const appHint = (api, owner) =>
-  `The pushtotalk app may not be installed on it yet: ${owner ? `${owner} (the owner) ` : 'the owner '}adds it at ` +
+  `The ${api.app.slug} app may not be installed on it yet: ${owner ? `${owner} (the owner) ` : 'the owner '}adds it at ` +
   `${appInstallUrl(api)} → "Only select repositories".`;
 
 /** Access + initialization status of a repository for the current token. */
@@ -266,7 +266,7 @@ export async function checkSpace(api, space, { probeWrite = true, viewerLogin } 
         checks.push({
           id: 'token', level: 'fail', label: 'Token is read-only for this repository',
           detail: api.app
-            ? `The pushtotalk app can't write here. ${appHint(api, notMine ? space.owner : null)} ` +
+            ? `The ${api.app.slug} app can't write here. ${appHint(api, notMine ? space.owner : null)} ` +
               'If it is installed, accept its updated permissions in the installation settings.'
             : notMine ? TOKEN_HINT_COLLABORATOR
               : 'Fine-grained token: set Contents → "Read and write". Classic token: enable the "repo" scope.',
@@ -321,7 +321,7 @@ export async function createSpace(api, { name, owner, viewerLogin, private: priv
     if (e.status === 422) throw new Error(`A repository named "${name}" already exists. Pick another name or add the existing one.`);
     if (e.status === 403 || e.status === 404) {
       throw new Error(api.app
-        ? `The pushtotalk app can't create repositories for you. Create it on github.com/new, add it at ${appInstallUrl(api)}, then add it here.`
+        ? `The ${api.app.slug} app can't create repositories for you. Create it on github.com/new, add it at ${appInstallUrl(api)}, then add it here.`
         : 'Your token is not allowed to create repositories. Create it on github.com/new instead, or use a token with ' +
           'Administration → "Read and write" (fine-grained, all repositories) or the "repo" scope (classic).');
     }
@@ -333,7 +333,7 @@ export async function createSpace(api, { name, owner, viewerLogin, private: priv
   } catch (e) {
     // Installed on "selected repositories" only: the new repo exists but the app can't see it yet.
     if (api.app && (e.status === 403 || e.status === 404)) {
-      const err = new Error(`Created ${spaceName(space)}, but the pushtotalk app can't access it yet. ` +
+      const err = new Error(`Created ${spaceName(space)}, but the ${api.app.slug} app can't access it yet. ` +
         `Add it at ${appInstallUrl(api)}, then open Setup and initialize it.`);
       err.status = e.status;
       err.created = space;
@@ -357,7 +357,7 @@ export async function inviteMember(api, space, login) {
     if (e.status === 404) throw new Error(`GitHub user "${user}" not found.`);
     if (e.status === 403) {
       throw new Error(api.app
-        ? 'Only repository admins can invite people (and the pushtotalk app must be installed on this repository). ' +
+        ? `Only repository admins can invite people (and the ${api.app.slug} app must be installed on this repository). ` +
           'You can also invite them on GitHub: Settings → Collaborators.'
         : 'Only repository admins can invite people, and the token needs Administration → "Read and write" ' +
           '(fine-grained) or the "repo" scope (classic). You can also invite them on GitHub: Settings → Collaborators.');

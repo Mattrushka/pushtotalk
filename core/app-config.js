@@ -2,8 +2,8 @@
 // clientId/slug are written by scripts/register-app.mjs; authUrl is the token-exchange Worker (auth/worker.js).
 // Read by the web client, the CLI and the Worker (which only accepts these callback URLs).
 export const GITHUB_APP = {
-  clientId: '',
-  slug: '',
+  clientId: 'Iv23liwEbFpJcUQ0O3rw',
+  slug: 'commitradio',
   authUrl: '',
   callbackUrls: [
     'https://mattrushka.github.io/pushtotalk/web/',

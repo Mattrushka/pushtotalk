@@ -75,13 +75,13 @@ npm run demo   # then open http://127.0.0.1:5173/test/ui-smoke.html   (browser s
 
 ## Signing in
 
-### With the pushtotalk GitHub App (recommended)
+### With the GitHub App [commitradio](https://github.com/apps/commitradio) (recommended)
 
 **Web:** *Sign in with GitHub*. **CLI:** `ptt login` (shows a code for github.com/login/device).
 No token to create, and it works the same for owners and collaborators:
 
-1. The **repo owner** installs the app on the chat repos: `https://github.com/apps/<slug>/installations/new`
-   → *Only select repositories*. (Sidebar → *Add repositories to the pushtotalk app*.)
+1. The **repo owner** installs the app on the chat repos: https://github.com/apps/commitradio/installations/new
+   → *Only select repositories*. (Sidebar → *Add repositories to the commitradio app*.)
 2. Everyone signs in. A collaborator's session reaches exactly the repos where **both** they have access
    **and** the app is installed — nothing else in their account.
 
@@ -151,7 +151,8 @@ No third-party scripts, ever — keep the zero-dependency rule.
 
 ## Setting up your own GitHub App + auth Worker
 
-Already done for `Mattrushka/pushtotalk`; for a fork:
+Already done for `Mattrushka/pushtotalk` (app: `commitradio`). For a fork — note that app names can't match an
+existing GitHub account name, so pick a free one on GitHub's form (the script reads back the final slug):
 
 1. `node scripts/register-app.mjs --repo you/pushtotalk [--org your-org]` → open the printed URL →
    *Continue to GitHub* → *Create GitHub App*. Writes `clientId`/`slug` to `core/app-config.js` and stores the

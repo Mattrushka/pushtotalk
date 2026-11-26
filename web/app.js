@@ -167,7 +167,10 @@ async function signIn(cred) {
   state.viewer = viewer;
   if (typeof cred === 'string') store.set(TOKEN_KEY, cred); // app token sets are stored (and refreshed) by makeApi's auth
   $('install-app').hidden = !api.app;
-  if (api.app) $('install-app').href = installUrl(GITHUB_APP);
+  if (api.app) {
+    $('install-app').href = installUrl(GITHUB_APP);
+    $('install-app').textContent = `Add repositories to the ${GITHUB_APP.slug} app ↗`;
+  }
   state.spaces = store.get(spacesKey(), []);
   state.spaceMeta = store.get(`${spacesKey()}.meta`, {});
   $('login').hidden = true;
@@ -429,7 +432,7 @@ function renderSetup() {
     h('label', { class: 'checkbox' }, h('input', { id: 'setup-create-private', type: 'checkbox', checked: true }), 'Private'),
     h('button', { id: 'setup-create', class: 'ghost small-btn', type: 'submit', disabled: busy }, 'Create space')),
     h('p', { class: 'muted small' }, state.api.app
-      ? 'Creates the repository in your account. If the pushtotalk app is installed on selected repositories only, add the new one to it afterwards.'
+      ? `Creates the repository in your account. If the ${GITHUB_APP.slug} app is installed on selected repositories only, add the new one to it afterwards.`
       : 'Needs a classic token with the "repo" scope, or a fine-grained token with Administration → "Read and write" on all repositories. ' +
         'Otherwise create the repo on github.com/new and connect it above.'));
 
@@ -874,7 +877,7 @@ function showLogin(message) {
   if (cred) {
     try {
       await signIn(cred);
-      if (installed) toast('pushtotalk app installed. Open Setup on a space to re-check access.');
+      if (installed) toast(`${GITHUB_APP.slug} app installed. Open Setup on a space to re-check access.`);
       return;
     } catch (err) {
       if (err.status === 401) store.del(TOKEN_KEY);
