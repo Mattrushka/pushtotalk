@@ -1,0 +1,47 @@
+# Deploys the token-exchange Worker (auth/) to Cloudflare when it or the app config changes.
+# Secrets: CLOUDFLARE_API_TOKEN (Workers Scripts: Edit), GH_APP_CLIENT_SECRET (from scripts/register-app.mjs).
+name: Deploy auth Worker
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - auth/**
+      - core/app-config.js
+      - .github/workflows/auth.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auth-worker
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: npm test
+      - name: Check app is registered
+        run: |
+          grep -q "clientId: '[^']" core/app-config.js || { echo "::error::core/app-config.js has no clientId yet (run scripts/register-app.mjs)"; exit 1; }
+      - id: wrangler
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          workingDirectory: auth
+          secrets: |
+            CLIENT_SECRET
+        env:
+          CLIENT_SECRET: ${{ secrets.GH_APP_CLIENT_SECRET }}
+      - name: Worker URL
+        env:
+          URL: ${{ steps.wrangler.outputs.deployment-url }}
+        run: |
+          echo "### Worker URL: $URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "Worker URL: $URL"

@@ -58,8 +58,92 @@ export class FakeGitHub {
     };
   };
 
+  // ---- GitHub App OAuth (github.com/login/*) ------------------------------
+  // Codes come from authorize(); device codes are approved with approveDevice(). Refresh tokens rotate.
+  addOAuthApp({ clientId, clientSecret, deviceFlow = true }) {
+    this.oauthApp = { clientId, clientSecret, deviceFlow };
+    this.codes = new Map();    // code -> { login, challenge, redirectUri }
+    this.refreshes = new Map(); // refresh token -> { login, access, viaDevice }
+    this.devices = new Map();   // device code -> { userCode, login|null, polls }
+    return this;
+  }
+  /** What GitHub does when the user approves: returns the code it would append to the redirect. */
+  authorize(login, { codeChallenge, redirectUri } = {}) {
+    const code = 'code-' + this.sha(login).slice(0, 12);
+    this.codes.set(code, { login, challenge: codeChallenge, redirectUri });
+    return code;
+  }
+  approveDevice(userCode, login) {
+    for (const d of this.devices.values()) if (d.userCode === userCode) d.login = login;
+  }
+  expireToken(token) { this.tokens.delete(token); }
+  /** GitHub App installed on "selected repositories": app tokens only reach these. */
+  installApp(...fullNames) {
+    this.installed = this.installed || new Set();
+    for (const n of fullNames) this.installed.add(n.toLowerCase());
+    return this;
+  }
+  appCanSee(tok, repo) { return !tok.app || !this.installed || this.installed.has(`${repo.owner}/${repo.name}`.toLowerCase()); }
+  issueUserToken(login, viaDevice) {
+    const access = 'ghu_' + this.sha(login).slice(0, 20);
+    const refresh = 'ghr_' + this.sha(login).slice(0, 20);
+    this.tokens.set(access, { login, readOnly: false, canCreate: true, app: true });
+    this.refreshes.set(refresh, { login, access, viaDevice });
+    return { access_token: access, expires_in: 28800, refresh_token: refresh, refresh_token_expires_in: 15897600, token_type: 'bearer', scope: '' };
+  }
+  oauthRoute(method, p, params) {
+    const app = this.oauthApp;
+    const err = (error) => json(200, { error, error_description: error });
+    if (!app || method !== 'POST') return notFound();
+    if (params.client_id !== app.clientId) return err('incorrect_client_credentials');
+    if (p === '/login/device/code') {
+      if (!app.deviceFlow) return err('device_flow_disabled');
+      const deviceCode = this.sha('device');
+      const userCode = `${deviceCode.slice(0, 4)}-${deviceCode.slice(4, 8)}`.toUpperCase();
+      this.devices.set(deviceCode, { userCode, login: null, polls: 0 });
+      return json(200, { device_code: deviceCode, user_code: userCode, verification_uri: 'https://github.com/login/device', expires_in: 900, interval: 5 });
+    }
+    if (p !== '/login/oauth/access_token') return notFound();
+    const grant = params.grant_type;
+    if (grant === 'urn:ietf:params:oauth:grant-type:device_code') {
+      const d = this.devices.get(params.device_code);
+      if (!d) return err('expired_token');
+      d.polls++;
+      if (!d.login) return err('authorization_pending');
+      this.devices.delete(params.device_code);
+      return json(200, this.issueUserToken(d.login, true));
+    }
+    if (grant === 'refresh_token') {
+      const r = this.refreshes.get(params.refresh_token);
+      if (!r) return err('bad_refresh_token');
+      if (!r.viaDevice && params.client_secret !== app.clientSecret) return err('incorrect_client_credentials');
+      this.refreshes.delete(params.refresh_token); // rotation: old pair is dead
+      this.tokens.delete(r.access);
+      return json(200, this.issueUserToken(r.login, r.viaDevice));
+    }
+    // authorization_code
+    if (params.client_secret !== app.clientSecret) return err('incorrect_client_credentials');
+    const c = this.codes.get(params.code);
+    if (!c) return err('bad_verification_code');
+    this.codes.delete(params.code);
+    if (c.redirectUri && params.redirect_uri && c.redirectUri !== params.redirect_uri) return err('redirect_uri_mismatch');
+    if (c.challenge) {
+      const ok = params.code_verifier && crypto.createHash('sha256').update(params.code_verifier).digest('base64')
+        .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') === c.challenge;
+      if (!ok) return err('bad_verification_code');
+    }
+    return json(200, this.issueUserToken(c.login, false));
+  }
+
   handle(method, url, headers, body) {
     const u = new URL(url, 'http://fake');
+    if (u.pathname.startsWith('/login/')) {
+      const ct = headers['Content-Type'] || headers['content-type'] || '';
+      const params = ct.includes('json') ? JSON.parse(body || '{}') : Object.fromEntries(new URLSearchParams(body || ''));
+      const res = this.oauthRoute(method, u.pathname, params);
+      this.calls.push({ method, path: u.pathname, status: res.status });
+      return res;
+    }
     const res = this.route(method, u, headers, body ? JSON.parse(body) : undefined);
     this.calls.push({ method, path: u.pathname + u.search, status: res.status });
     return res;
@@ -76,7 +160,7 @@ export class FakeGitHub {
 
     if (method === 'GET' && p === '/user') return json(200, { login, name: login, avatar_url: `https://avatars.example/${login}` });
     if (method === 'GET' && p === '/user/repos') {
-      const repos = [...this.repos.values()].filter((r) => r.writers.has(login)).map((r) => this.repoJson(r, login));
+      const repos = [...this.repos.values()].filter((r) => r.writers.has(login) && this.appCanSee(tok, r)).map((r) => this.repoJson(r, login));
       return json(200, repos);
     }
     if (method === 'POST' && (p === '/user/repos' || /^\/orgs\/[^/]+\/repos$/.test(p))) {
@@ -90,7 +174,7 @@ export class FakeGitHub {
     const m = /^\/repos\/([^/]+)\/([^/]+)(\/.*)?$/.exec(p);
     if (!m) return notFound();
     const repo = this.repos.get(`${m[1]}/${m[2]}`.toLowerCase());
-    if (!repo || (repo.private && !repo.writers.has(login))) return notFound();
+    if (!repo || (repo.private && !repo.writers.has(login)) || !this.appCanSee(tok, repo)) return notFound();
     const rest = m[3] || '';
     if (method !== 'GET' && (!repo.writers.has(login) || tok.readOnly)) return denied();
     const empty = repo.refs.size === 0;

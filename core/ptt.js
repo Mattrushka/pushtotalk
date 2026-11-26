@@ -31,22 +31,32 @@ export class GitHubError extends Error {
 }
 
 export class GitHubApi {
-  constructor({ token, fetch: fetchImpl, baseUrl = 'https://api.github.com' } = {}) {
+  /**
+   * token: a fixed token (PAT, `gh auth token`).  auth: a refreshing GitHub App sign-in (core/auth.js
+   * createTokenAuth) — on 401 it is refreshed once and the request retried.  app: { slug } when signed in
+   * through the GitHub App, so error messages can point at its installation page.
+   */
+  constructor({ token, auth, app, fetch: fetchImpl, baseUrl = 'https://api.github.com' } = {}) {
     const f = fetchImpl || (typeof fetch === 'function' ? fetch.bind(globalThis) : null);
     if (!f) throw new Error('No fetch implementation available; pass { fetch } explicitly.');
     this.token = token;
+    this.auth = auth || null;
+    this.app = app || null;
     this.fetch = f;
     this.baseUrl = baseUrl.replace(/\/$/, '');
     this.rateLimit = null;
   }
 
   /** Low-level request. Returns { status, data, etag }. A 304 returns { status: 304, data: null }. */
-  async request(method, path, { body, etag, accept } = {}) {
+  async request(method, path, opts = {}) {
+    const { body, etag, accept } = opts;
     const headers = {
       Accept: accept || 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
     };
-    if (this.token) headers.Authorization = `Bearer ${this.token}`;
+    const token = this.auth ? await this.auth.getToken() : this.token;
+    if (!token && this.auth) throw new GitHubError(401, 'Your session expired. Please sign in again.', null);
+    if (token) headers.Authorization = `Bearer ${token}`;
     if (etag) headers['If-None-Match'] = etag;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
 
@@ -63,6 +73,11 @@ export class GitHubApi {
     }
 
     if (res.status === 304) return { status: 304, data: null, etag };
+    if (res.status === 401 && this.auth && !opts.retried) {
+      const fresh = await this.auth.refresh(token);
+      if (!fresh) throw new GitHubError(401, 'Your session expired. Please sign in again.', null);
+      return this.request(method, path, { ...opts, retried: true });
+    }
 
     const text = await res.text();
     let data = null;
@@ -142,6 +157,11 @@ export const TOKEN_HINT_COLLABORATOR =
   'If this is someone else\'s personal repository and you are a collaborator, fine-grained tokens cannot write to it — ' +
   'use a classic token with the "repo" scope (or the token from `gh auth token`).';
 
+const appInstallUrl = (api) => `https://github.com/apps/${api.app.slug}/installations/new`;
+const appHint = (api, owner) =>
+  `The pushtotalk app may not be installed on it yet: ${owner ? `${owner} (the owner) ` : 'the owner '}adds it at ` +
+  `${appInstallUrl(api)} → "Only select repositories".`;
+
 /** Access + initialization status of a repository for the current token. */
 export async function spaceInfo(api, space) {
   const base = repoPath(space);
@@ -150,7 +170,9 @@ export async function spaceInfo(api, space) {
     repo = await api.get(base);
   } catch (e) {
     if (e.status === 404) {
-      const err = new Error(`${spaceName(space)} not found, or your token has no access to it. For private repos, make sure the token includes this repository.`);
+      const err = new Error(api.app
+        ? `${spaceName(space)} not found, or you have no access to it. ${appHint(api, space.owner)}`
+        : `${spaceName(space)} not found, or your token has no access to it. For private repos, make sure the token includes this repository.`);
       err.status = 404;
       throw err;
     }
@@ -202,8 +224,11 @@ export async function checkSpace(api, space, { probeWrite = true, viewerLogin } 
     if (e.status === 404) {
       checks.push({
         id: 'found', level: 'fail', label: `${spaceName(space)} not found`,
-        detail: 'Check the spelling. For private repos the token must include this repository' +
-          (notMine ? `. ${TOKEN_HINT_COLLABORATOR}` : ' (fine-grained token → Repository access).'),
+        detail: api.app
+          ? `Check the spelling. ${appHint(api, notMine ? space.owner : null)}` +
+            (notMine ? ` ${space.owner} must also add you as a collaborator.` : '')
+          : 'Check the spelling. For private repos the token must include this repository' +
+            (notMine ? `. ${TOKEN_HINT_COLLABORATOR}` : ' (fine-grained token → Repository access).'),
       });
       return { info: null, checks, ready: false };
     }
@@ -240,8 +265,11 @@ export async function checkSpace(api, space, { probeWrite = true, viewerLogin } 
         if (e.status !== 403 && e.status !== 404) throw e;
         checks.push({
           id: 'token', level: 'fail', label: 'Token is read-only for this repository',
-          detail: notMine ? TOKEN_HINT_COLLABORATOR
-            : 'Fine-grained token: set Contents → "Read and write". Classic token: enable the "repo" scope.',
+          detail: api.app
+            ? `The pushtotalk app can't write here. ${appHint(api, notMine ? space.owner : null)} ` +
+              'If it is installed, accept its updated permissions in the installation settings.'
+            : notMine ? TOKEN_HINT_COLLABORATOR
+              : 'Fine-grained token: set Contents → "Read and write". Classic token: enable the "repo" scope.',
         });
       }
     }
@@ -292,13 +320,27 @@ export async function createSpace(api, { name, owner, viewerLogin, private: priv
   } catch (e) {
     if (e.status === 422) throw new Error(`A repository named "${name}" already exists. Pick another name or add the existing one.`);
     if (e.status === 403 || e.status === 404) {
-      throw new Error('Your token is not allowed to create repositories. Create it on github.com/new instead, or use a token with ' +
-        'Administration → "Read and write" (fine-grained, all repositories) or the "repo" scope (classic).');
+      throw new Error(api.app
+        ? `The pushtotalk app can't create repositories for you. Create it on github.com/new, add it at ${appInstallUrl(api)}, then add it here.`
+        : 'Your token is not allowed to create repositories. Create it on github.com/new instead, or use a token with ' +
+          'Administration → "Read and write" (fine-grained, all repositories) or the "repo" scope (classic).');
     }
     throw e;
   }
   const space = { owner: repo.owner.login, repo: repo.name };
-  return initSpace(api, space, { title: title || name });
+  try {
+    return await initSpace(api, space, { title: title || name });
+  } catch (e) {
+    // Installed on "selected repositories" only: the new repo exists but the app can't see it yet.
+    if (api.app && (e.status === 403 || e.status === 404)) {
+      const err = new Error(`Created ${spaceName(space)}, but the pushtotalk app can't access it yet. ` +
+        `Add it at ${appInstallUrl(api)}, then open Setup and initialize it.`);
+      err.status = e.status;
+      err.created = space;
+      throw err;
+    }
+    throw e;
+  }
 }
 
 /**
@@ -314,8 +356,11 @@ export async function inviteMember(api, space, login) {
   } catch (e) {
     if (e.status === 404) throw new Error(`GitHub user "${user}" not found.`);
     if (e.status === 403) {
-      throw new Error('Only repository admins can invite people, and the token needs Administration → "Read and write" ' +
-        '(fine-grained) or the "repo" scope (classic). You can also invite them on GitHub: Settings → Collaborators.');
+      throw new Error(api.app
+        ? 'Only repository admins can invite people (and the pushtotalk app must be installed on this repository). ' +
+          'You can also invite them on GitHub: Settings → Collaborators.'
+        : 'Only repository admins can invite people, and the token needs Administration → "Read and write" ' +
+          '(fine-grained) or the "repo" scope (classic). You can also invite them on GitHub: Settings → Collaborators.');
     }
     if (e.status === 422) throw new Error(e.message);
     throw e;

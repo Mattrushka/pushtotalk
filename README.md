@@ -69,11 +69,42 @@ They accept the invitation at `github.com/you/pushtotalk-test/invitations`, sign
 ### Automated
 
 ```sh
-npm test                                          # 15 core tests (in-memory fake GitHub) + 5 CSP checks
+npm test                                          # core, auth (Worker, refresh, device flow) and CSP tests
 npm run demo   # then open http://127.0.0.1:5173/test/ui-smoke.html   (browser smoke test, ~20 checks)
 ```
 
-## Tokens
+## Signing in
+
+### With the pushtotalk GitHub App (recommended)
+
+**Web:** *Sign in with GitHub*. **CLI:** `ptt login` (shows a code for github.com/login/device).
+No token to create, and it works the same for owners and collaborators:
+
+1. The **repo owner** installs the app on the chat repos: `https://github.com/apps/<slug>/installations/new`
+   → *Only select repositories*. (Sidebar → *Add repositories to the pushtotalk app*.)
+2. Everyone signs in. A collaborator's session reaches exactly the repos where **both** they have access
+   **and** the app is installed — nothing else in their account.
+
+The app asks for Contents (read/write: messages, images), Metadata (read) and Administration (read/write:
+*Create space*, *Invite people*), on the selected repositories only. Sessions last 8 hours and refresh
+themselves for 6 months (refresh tokens rotate; tabs coordinate via the Web Locks API).
+
+How it fits together:
+
+```
+browser ──authorize (PKCE)──▶ github.com ──code──▶ browser ──code+verifier──▶ auth Worker ──+client secret──▶ github.com
+browser ◀───────────── user access token (8 h) + refresh token (6 mo) ◀─────────────┘
+browser ──────────────────────────── everything else ───────────────────────────────▶ api.github.com
+CLI     ──device flow + refresh (no secret needed)──▶ github.com
+```
+
+The Worker (`auth/worker.js`) exists because the web flow's code exchange and refresh need the client secret
+and `github.com/login/*` sends no CORS headers. It stores and logs nothing, only answers the callback URLs in
+`core/app-config.js`, and only redeems codes for the caller's own callback URL.
+
+### With a personal token
+
+Still supported (*Use a personal access token instead* / `ptt login <token>`), e.g. without the app installed:
 
 | Who | Token |
 |---|---|
@@ -82,13 +113,15 @@ npm run demo   # then open http://127.0.0.1:5173/test/ui-smoke.html   (browser s
 | Optional: create repos / invite from the app | Classic `repo` scope, or fine-grained with **Administration: Read and write** (all repositories). Otherwise do these two steps on github.com. |
 
 The setup checklist verifies write access with a tiny test upload (an unreferenced git object — nothing is committed).
-Tokens are stored in the browser's localStorage / the CLI config file (mode 600) and sent only to api.github.com.
+Tokens are stored in the browser's localStorage / the CLI config file (mode 600) and sent only to api.github.com
+(app refresh tokens also to the auth Worker).
 
 ## CLI
 
 ```sh
 node cli/ptt.mjs help                     # `npm link` makes it available as `ptt`
-ptt login <token>                         # or PTT_TOKEN / GITHUB_TOKEN env, or `gh auth login`
+ptt login                                 # GitHub App sign-in (device code); `ptt logout`
+ptt login <token>                         # or a token: PTT_TOKEN / GITHUB_TOKEN env, or `gh auth login`
 ptt space discover                        # repos you can access (🔒 = private)
 ptt space check owner/repo                # checklist
 ptt space add owner/repo --init           # check, initialize if needed, add
@@ -111,21 +144,39 @@ Custom domain: Settings → Pages → Custom domain, then the URL is `https://ch
 
 **Security model.** The token sits in the page's localStorage, so the page must never run foreign code.
 `web/index.html` carries a strict Content-Security-Policy as `<meta>` (Pages can't set headers): scripts and
-styles only from the site itself, network only to `api.github.com`, images only `blob:` + GitHub avatars,
+styles only from the site itself, network only to `api.github.com` and the auth Worker, images only `blob:` + GitHub avatars,
 no form submissions (a failed JS submit can't leak the token into a URL). `test/csp.test.mjs` guards it.
 `npm run web` / `npm run demo` widen `connect-src` to localhost for the fake API; nothing else changes.
 No third-party scripts, ever — keep the zero-dependency rule.
+
+## Setting up your own GitHub App + auth Worker
+
+Already done for `Mattrushka/pushtotalk`; for a fork:
+
+1. `node scripts/register-app.mjs --repo you/pushtotalk [--org your-org]` → open the printed URL →
+   *Continue to GitHub* → *Create GitHub App*. Writes `clientId`/`slug` to `core/app-config.js` and stores the
+   client secret as the Actions secret `GH_APP_CLIENT_SECRET` (never printed; private key is discarded).
+   Edit `callbackUrls` in `core/app-config.js` first if your Pages URL differs.
+2. App settings → tick **Enable Device Flow** (for `ptt login`).
+3. Cloudflare: free account, open *Workers & Pages* once (creates your `workers.dev` subdomain), create an API
+   token (*Edit Cloudflare Workers* template is enough), then `gh secret set CLOUDFLARE_API_TOKEN`.
+4. Push → `.github/workflows/auth.yml` deploys the Worker; its URL is in the run summary. Put it in
+   `core/app-config.js` → `authUrl` **and** in `connect-src` of `web/index.html` (`npm test` checks they match).
 
 ## Files
 
 ```
 core/ptt.js          GitHub client, spaces (check/init/create/invite), channels, messages, ChannelWatcher
+core/auth.js         GitHub App sign-in: PKCE web flow, device flow, self-refreshing sessions
+core/app-config.js   public app config (client ID, slug, Worker URL, callback URLs)
+auth/                token-exchange Cloudflare Worker (holds the client secret) + wrangler.toml
 web/                 static web client (index.html, app.js, style.css)
 cli/                 command-line client (+ fetch shim for Node < 18)
 scripts/serve.mjs    static server for web/ (127.0.0.1 + localhost)
 scripts/demo.mjs     fake GitHub + web server in one command
-test/                core + CSP tests, in-memory fake GitHub, fake server, browser smoke test
-.github/workflows/   test + deploy to GitHub Pages
+scripts/register-app.mjs   registers the GitHub App from a manifest
+test/                core, auth and CSP tests, in-memory fake GitHub (+ OAuth), fake server, browser smoke test
+.github/workflows/   test + deploy to GitHub Pages; deploy the auth Worker
 ```
 
 The web client's `?api=` override is only honoured when both the page and the API are on localhost.
@@ -135,7 +186,8 @@ The web client's `?api=` override is only honoured when both the page and the AP
 - **Permanent history.** Deleting a message means rewriting the branch; GitHub may keep cached copies.
 - **Latency** 1–5 s (polling). A webhook relay would bring it under 1 s.
 - **Sending** is capped by GitHub's secondary rate limits (~80 content writes/min) — fine for humans.
-- **Collaborators need classic tokens.** A GitHub App would fix this properly (needs a tiny backend for OAuth).
+- **Sign-out is local.** It deletes the session from this browser/CLI; the access token itself stays valid
+  until it expires (≤ 8 h). Revoke everything at github.com/settings/apps/authorizations.
 - **Authenticity:** commits are attributed to the token's GitHub account. A message someone writes onto
   another person's branch is flagged (`⚠︎ on alice's branch`).
 - GitHub's Acceptable Use Policy applies — fine for personal/team use, not a consumer-scale messenger.

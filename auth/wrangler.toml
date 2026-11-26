@@ -1,0 +1,7 @@
+# Token-exchange Worker for the pushtotalk GitHub App. Deployed by .github/workflows/auth.yml.
+# The client ID comes from core/app-config.js (bundled); the secret CLIENT_SECRET is set by the workflow.
+name = "pushtotalk-auth"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+preview_urls = false

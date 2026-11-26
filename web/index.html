@@ -18,6 +18,9 @@
     <form id="login-form" class="login-card">
       <h1 class="brand">push<span>to</span>talk</h1>
       <p class="muted">A messenger where every message is a commit in a GitHub repository.</p>
+      <button type="button" id="github-signin" class="primary github-signin" hidden>Sign in with GitHub</button>
+      <button type="button" id="show-pat" class="link" hidden>Use a personal access token instead</button>
+      <div id="pat-section" class="pat-section">
       <label for="token">GitHub token</label>
       <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_… or ghp_…" required>
       <button type="submit" class="primary">Sign in</button>
@@ -36,6 +39,7 @@
         <p><b>Chatting in someone else's repo?</b> Fine-grained tokens can't write to repositories where you're only a collaborator. Use a <a href="https://github.com/settings/tokens/new?scopes=repo&amp;description=pushtotalk" target="_blank" rel="noopener">classic token with the <code>repo</code> scope</a>, or the output of <code>gh auth token</code>.</p>
         <p>The token is stored only in this browser and sent only to api.github.com.</p>
       </details>
+      </div>
     </form>
   </main>
 
@@ -58,6 +62,7 @@
         <div class="sidebar-links">
           <button id="discover" class="link">Browse my repositories…</button>
           <button id="new-space" class="link">Set up / create a space…</button>
+          <a id="install-app" class="link" target="_blank" rel="noopener" hidden>Add repositories to the pushtotalk app ↗</a>
         </div>
       </section>
 

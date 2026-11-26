@@ -4,10 +4,12 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { withDevCsp } from '../scripts/serve.mjs';
+import { GITHUB_APP } from '../core/app-config.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const html = fs.readFileSync(path.join(ROOT, 'web/index.html'), 'utf8');
-const code = ['web/app.js', 'core/ptt.js'].map((f) => fs.readFileSync(path.join(ROOT, f), 'utf8')).join('\n');
+const AUTH_ORIGIN = GITHUB_APP.authUrl ? new URL(GITHUB_APP.authUrl).origin : null;
+const code = ['web/app.js', 'core/ptt.js', 'core/auth.js'].map((f) => fs.readFileSync(path.join(ROOT, f), 'utf8')).join('\n');
 
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
@@ -25,7 +27,8 @@ test('policy is strict', () => {
   assert.deepEqual(policy['default-src'], ["'none'"]);
   assert.deepEqual(policy['script-src'], ["'self'"]);
   assert.deepEqual(policy['style-src'], ["'self'"]);
-  assert.deepEqual(policy['connect-src'], ['https://api.github.com']);
+  // api.github.com + the token-exchange Worker from core/app-config.js — nothing else
+  assert.deepEqual(policy['connect-src'], ['https://api.github.com', ...(AUTH_ORIGIN ? [AUTH_ORIGIN] : [])]);
   assert.deepEqual(policy['form-action'], ["'none'"]); // a failed JS submit must never put the token in a URL
   assert.deepEqual(policy['base-uri'], ["'none'"]);
   assert.ok(!meta[1].includes('unsafe-'), 'no unsafe-* sources');
@@ -43,8 +46,17 @@ test('client code stays inside the policy', () => {
   assert.ok(!/['"]data:/.test(code), 'data: URL (img-src only allows blob:)');
   assert.ok(!/setAttribute\(\s*['"]style['"]|\bstyle\s*:/.test(code), 'style attribute (use el.style.x or CSS classes)');
   const origins = new Set([...code.matchAll(/https:\/\/[a-z0-9.-]+/g)].map((m) => m[0]));
-  const allowed = new Set(['https://api.github.com', 'https://github.com']); // github.com only in links
+  const allowed = new Set(['https://api.github.com', 'https://github.com']); // github.com: links + sign-in navigation
   for (const o of origins) assert.ok(allowed.has(o), `unexpected origin in client code: ${o}`);
+});
+
+test('GitHub App config is consistent', () => {
+  for (const u of GITHUB_APP.callbackUrls) {
+    const url = new URL(u);
+    assert.ok(url.protocol === 'https:' || ['127.0.0.1', 'localhost'].includes(url.hostname), `callback must be https or loopback: ${u}`);
+    assert.ok(u.endsWith('/web/'), `callback must be the web client: ${u}`);
+  }
+  if (GITHUB_APP.authUrl) assert.equal(new URL(GITHUB_APP.authUrl).protocol, 'https:');
 });
 
 test('dev server widens only connect-src, only to localhost', () => {

@@ -3,6 +3,10 @@ import {
   GitHubApi, getViewer, parseSpace, spaceName, checkSpace, initSpace, createSpace, inviteMember, discoverSpaces,
   listChannels, validateChannel, sendMessage, ChannelWatcher, getImage, IMAGE_TYPES, MAX_IMAGE_BYTES,
 } from '../core/ptt.js';
+import { GITHUB_APP, appConfigured, installUrl } from '../core/app-config.js';
+import {
+  createTokenAuth, tokenSetFromResponse, oauthErrorMessage, workerPost, authorizeUrl, pkceChallenge, randomString,
+} from '../core/auth.js';
 
 const POLL_MS = 3000;
 const POLL_ERROR_MS = 15000;
@@ -97,6 +101,11 @@ function resolveApiUrl() {
 }
 const API_URL = resolveApiUrl();
 const TOKEN_KEY = API_URL === 'https://api.github.com' ? 'ptt.token' : `ptt.token@${API_URL}`;
+// GitHub App sign-in is offered when the app is configured and this page is one of its callback URLs.
+const CALLBACK_URL = location.origin + location.pathname.replace(/index\.html$/, '');
+const APP_SIGNIN = API_URL === 'https://api.github.com' && appConfigured(GITHUB_APP) && GITHUB_APP.callbackUrls.includes(CALLBACK_URL);
+const OAUTH_PENDING_KEY = 'ptt.oauth';  // sessionStorage: { state, verifier } while on github.com
+const FLASH_KEY = 'ptt.flash';          // sessionStorage: message for the login screen after a reload
 
 // ---------------------------------------------------------------------------
 // State
@@ -138,12 +147,27 @@ function scrollToBottomIfSticky() {
 // Auth
 // ---------------------------------------------------------------------------
 
-async function signIn(token) {
-  const api = new GitHubApi({ token, baseUrl: API_URL });
+// Stored credential: a string (personal token) or a GitHub App token set { kind: 'app', access, refresh, … }.
+function makeApi(cred) {
+  if (typeof cred === 'string') return new GitHubApi({ token: cred, baseUrl: API_URL });
+  const auth = createTokenAuth({
+    load: () => { const v = store.get(TOKEN_KEY); return v && typeof v === 'object' ? v : null; },
+    save: (set) => (set ? store.set(TOKEN_KEY, set) : store.del(TOKEN_KEY)),
+    refresh: (refreshToken) => workerPost(window.fetch.bind(window), GITHUB_APP.authUrl, '/refresh', { refresh_token: refreshToken }),
+    // Refresh tokens rotate: only one tab may use one, the others pick up the result from localStorage.
+    lock: navigator.locks ? (fn) => navigator.locks.request('ptt-token-refresh', fn) : undefined,
+  });
+  return new GitHubApi({ auth, app: { slug: GITHUB_APP.slug }, baseUrl: API_URL });
+}
+
+async function signIn(cred) {
+  const api = makeApi(cred);
   const viewer = await getViewer(api);
   state.api = api;
   state.viewer = viewer;
-  store.set(TOKEN_KEY, token);
+  if (typeof cred === 'string') store.set(TOKEN_KEY, cred); // app token sets are stored (and refreshed) by makeApi's auth
+  $('install-app').hidden = !api.app;
+  if (api.app) $('install-app').href = installUrl(GITHUB_APP);
   state.spaces = store.get(spacesKey(), []);
   state.spaceMeta = store.get(`${spacesKey()}.meta`, {});
   $('login').hidden = true;
@@ -156,10 +180,32 @@ async function signIn(token) {
   else openSetup('');
 }
 
-function signOut() {
+function signOut(reason) {
   stopPolling();
   store.del(TOKEN_KEY);
+  if (reason) sessionStorage.setItem(FLASH_KEY, reason);
   location.reload();
+}
+
+async function startGitHubSignIn() {
+  const verifier = randomString(32);
+  const st = randomString(16);
+  sessionStorage.setItem(OAUTH_PENDING_KEY, JSON.stringify({ state: st, verifier }));
+  location.assign(authorizeUrl({
+    clientId: GITHUB_APP.clientId, redirectUri: CALLBACK_URL, state: st, codeChallenge: await pkceChallenge(verifier),
+  }));
+}
+
+/** Back from github.com with ?code=…&state=… (or ?error=…). Returns a token set, or throws. */
+async function finishGitHubSignIn(q) {
+  const pending = JSON.parse(sessionStorage.getItem(OAUTH_PENDING_KEY) || 'null');
+  sessionStorage.removeItem(OAUTH_PENDING_KEY);
+  if (q.get('error')) throw new Error(oauthErrorMessage({ error: q.get('error'), error_description: q.get('error_description') }));
+  if (!pending || pending.state !== q.get('state')) throw new Error('Sign-in could not be verified. Please try again.');
+  const data = await workerPost(window.fetch.bind(window), GITHUB_APP.authUrl, '/token', {
+    code: q.get('code'), code_verifier: pending.verifier, redirect_uri: CALLBACK_URL,
+  });
+  return tokenSetFromResponse(data);
 }
 
 $('login-form').addEventListener('submit', async (e) => {
@@ -175,7 +221,16 @@ $('login-form').addEventListener('submit', async (e) => {
     btn.disabled = false;
   }
 });
-$('logout').addEventListener('click', signOut);
+$('logout').addEventListener('click', () => signOut());
+$('github-signin').addEventListener('click', () => {
+  $('github-signin').disabled = true;
+  startGitHubSignIn().catch((err) => { $('github-signin').disabled = false; $('login-error').textContent = err.message; });
+});
+$('show-pat').addEventListener('click', () => {
+  $('show-pat').hidden = true;
+  $('pat-section').hidden = false;
+  $('token').focus();
+});
 if (API_URL !== 'https://api.github.com') {
   $('demo-hint').hidden = false;
   document.querySelectorAll('[data-demo-token]').forEach((b) => b.addEventListener('click', () => {
@@ -373,8 +428,10 @@ function renderSetup() {
     h('input', { id: 'setup-create-name', type: 'text', placeholder: 'repository-name', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'New repository name' }),
     h('label', { class: 'checkbox' }, h('input', { id: 'setup-create-private', type: 'checkbox', checked: true }), 'Private'),
     h('button', { id: 'setup-create', class: 'ghost small-btn', type: 'submit', disabled: busy }, 'Create space')),
-    h('p', { class: 'muted small' }, 'Needs a classic token with the "repo" scope, or a fine-grained token with Administration → "Read and write" on all repositories. ' +
-      'Otherwise create the repo on github.com/new and connect it above.'));
+    h('p', { class: 'muted small' }, state.api.app
+      ? 'Creates the repository in your account. If the pushtotalk app is installed on selected repositories only, add the new one to it afterwards.'
+      : 'Needs a classic token with the "repo" scope, or a fine-grained token with Administration → "Read and write" on all repositories. ' +
+        'Otherwise create the repo on github.com/new and connect it above.'));
 
   $('setup').replaceChildren(h('div', { class: 'setup-inner' }, checkCard, inviteCard, createCard));
 }
@@ -526,7 +583,7 @@ async function poll() {
   } catch (err) {
     if (watcher !== state.watcher) return;
     $('status').textContent = 'offline – retrying';
-    if (err.status === 401) return signOut();
+    if (err.status === 401) return signOut('Your session expired. Sign in again.');
     delay = POLL_ERROR_MS;
   }
   if (watcher === state.watcher) {
@@ -783,16 +840,50 @@ function closeNav() { $('app').classList.remove('nav-open'); }
 $('menu').addEventListener('click', () => $('app').classList.toggle('nav-open'));
 $('messages').addEventListener('click', closeNav);
 
+function showLogin(message) {
+  if (APP_SIGNIN) {
+    $('github-signin').hidden = false;
+    $('show-pat').hidden = false;
+    $('pat-section').hidden = true;
+  }
+  $('login-error').textContent = message || '';
+  $('login').hidden = false;
+  (APP_SIGNIN ? $('github-signin') : $('token')).focus();
+}
+
 (async function boot() {
-  const token = store.get(TOKEN_KEY);
-  if (token) {
-    try { await signIn(token); return; } catch (err) {
-      if (err.status === 401) store.del(TOKEN_KEY);
-      $('login-error').textContent = err.status === 401 ? 'Your saved token expired. Sign in again.' : err.message;
+  const returned = new URLSearchParams(location.search); // as GitHub sent us back
+  const q = new URLSearchParams(location.search);
+  let flash = sessionStorage.getItem(FLASH_KEY);
+  sessionStorage.removeItem(FLASH_KEY);
+  const oauthReturn = APP_SIGNIN && (q.has('code') || q.has('error'));
+  const installed = q.has('installation_id'); // back from installing the app (setup URL)
+  if (oauthReturn || installed) {
+    q.delete('code'); q.delete('state'); q.delete('error'); q.delete('error_description');
+    q.delete('installation_id'); q.delete('setup_action');
+    history.replaceState(null, '', location.pathname + (q.toString() ? `?${q}` : '')); // never keep the code in history
+  }
+  if (oauthReturn) {
+    try {
+      store.set(TOKEN_KEY, await finishGitHubSignIn(returned));
+    } catch (err) {
+      return showLogin(err.message);
     }
   }
-  $('login').hidden = false;
-  $('token').focus();
+  const cred = store.get(TOKEN_KEY);
+  if (cred) {
+    try {
+      await signIn(cred);
+      if (installed) toast('pushtotalk app installed. Open Setup on a space to re-check access.');
+      return;
+    } catch (err) {
+      if (err.status === 401) store.del(TOKEN_KEY);
+      flash = err.status === 401
+        ? (typeof cred === 'string' ? 'Your saved token expired. Sign in again.' : 'Your session expired. Sign in again.')
+        : err.message;
+    }
+  }
+  showLogin(flash);
 })();
 
 // Expose for debugging in the console.

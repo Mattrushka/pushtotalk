@@ -74,6 +74,11 @@ input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 
 }
 .login-card h1 { font-size: 30px; }
 .login-card label { font-weight: 600; font-size: 13px; }
+.pat-section { display: grid; gap: 12px; }
+.pat-section[hidden] { display: none; }
+.github-signin { padding: 11px 14px; }
+a.link { text-decoration: none; }
+a.link[hidden] { display: none; }
 .help { font-size: 13px; color: var(--muted); }
 .help summary { cursor: pointer; }
 .help ul { padding-left: 18px; }

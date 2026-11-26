@@ -9,6 +9,8 @@ import {
   GitHubApi, getViewer, parseSpace, spaceName, checkSpace, initSpace, createSpace, inviteMember, discoverSpaces,
   listChannels, sendMessage, ChannelWatcher, IMAGE_TYPES, MAX_IMAGE_BYTES,
 } from '../core/ptt.js';
+import { GITHUB_APP } from '../core/app-config.js';
+import { createTokenAuth, startDeviceFlow, pollDeviceFlow, refreshDeviceToken } from '../core/auth.js';
 
 const CONFIG_DIR = path.join(os.homedir(), '.config', 'pushtotalk');
 const CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
@@ -20,7 +22,9 @@ const dim = c(2); const bold = c(1); const cyan = c(36); const yellow = c(33); c
 const HELP = `${bold('ptt')} — a messenger on top of a GitHub repository
 
 ${bold('Setup')}
-  ptt login [token]            Save a GitHub token (or set PTT_TOKEN / GITHUB_TOKEN, or use \`gh auth login\`)
+  ptt login                    Sign in with GitHub (shows a code to enter at github.com/login/device)
+  ptt login <token>            Use a personal token instead (or PTT_TOKEN / GITHUB_TOKEN, or \`gh auth login\`)
+  ptt logout
   ptt whoami
 
 ${bold('Spaces')} (repositories, private ones included)
@@ -77,10 +81,45 @@ function resolveToken(cfg) {
   try { return execFileSync('gh', ['auth', 'token'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch (_) { return null; }
 }
 
+/** GitHub App session from `ptt login` (device flow). Refreshes itself; no client secret involved. */
+function appAuth(cfg) {
+  return createTokenAuth({
+    load: () => loadConfig().auth || null, // re-read: a parallel `ptt watch` may have refreshed already
+    save: (set) => {
+      const cur = loadConfig();
+      if (set) cur.auth = set; else delete cur.auth;
+      saveConfig(cur);
+      // keep the in-memory copy current, or a later saveConfig(cfg) would write back the rotated-away pair
+      if (set) cfg.auth = set; else delete cfg.auth;
+    },
+    refresh: (refreshToken) => refreshDeviceToken({ clientId: GITHUB_APP.clientId, refreshToken, fetch: fetchImpl }),
+  });
+}
+
 function api(cfg) {
+  const envToken = process.env.PTT_TOKEN || process.env.GITHUB_TOKEN;
+  if (!envToken && cfg.auth && GITHUB_APP.clientId) {
+    return new GitHubApi({ auth: appAuth(cfg), app: { slug: GITHUB_APP.slug }, fetch: fetchImpl, baseUrl: API_URL });
+  }
   const token = resolveToken(cfg);
-  if (!token) throw new Error('No GitHub token. Run `ptt login <token>` or set PTT_TOKEN.');
+  if (!token) throw new Error('Not signed in. Run `ptt login` (or `ptt login <token>`, or set PTT_TOKEN).');
   return new GitHubApi({ token, fetch: fetchImpl, baseUrl: API_URL });
+}
+
+async function deviceLogin(cfg) {
+  if (!GITHUB_APP.clientId) throw new Error('GitHub sign-in is not configured yet. Use `ptt login <token>`.');
+  const start = await startDeviceFlow({ clientId: GITHUB_APP.clientId, fetch: fetchImpl });
+  console.log(`Open ${bold(start.verificationUri)} and enter the code ${bold(cyan(start.userCode))}`);
+  console.log(dim('Waiting for you to approve on GitHub…'));
+  const set = await pollDeviceFlow({
+    clientId: GITHUB_APP.clientId, deviceCode: start.deviceCode, interval: start.interval, expiresIn: start.expiresIn, fetch: fetchImpl,
+  });
+  const viewer = await getViewer(new GitHubApi({ token: set.access, fetch: fetchImpl, baseUrl: API_URL }));
+  const next = { ...cfg, auth: set, login: viewer.login };
+  delete next.token;
+  saveConfig(next);
+  console.log(green(`Logged in as ${viewer.login}. Session saved to ${CONFIG_FILE}`));
+  console.log(dim(`Chat repos must have the pushtotalk app installed: https://github.com/apps/${GITHUB_APP.slug}/installations/new`));
 }
 
 async function me(cfg, gh) {
@@ -146,10 +185,18 @@ async function main() {
 
   switch (cmd) {
     case 'login': {
-      const token = sub || fs.readFileSync(0, 'utf8').trim();
+      if (!sub && process.stdin.isTTY) return deviceLogin(cfg);
+      const token = sub && sub !== '-' ? sub : fs.readFileSync(0, 'utf8').trim(); // `echo $T | ptt login -`
       const viewer = await getViewer(new GitHubApi({ token, fetch: fetchImpl, baseUrl: API_URL }));
-      saveConfig({ ...cfg, token, login: viewer.login });
+      const next = { ...cfg, token, login: viewer.login };
+      delete next.auth;
+      saveConfig(next);
       return console.log(green(`Logged in as ${viewer.login}. Token saved to ${CONFIG_FILE}`));
+    }
+    case 'logout': {
+      delete cfg.token; delete cfg.auth; delete cfg.login;
+      saveConfig(cfg);
+      return console.log('Signed out. (Tokens from PTT_TOKEN, GITHUB_TOKEN or `gh` are not affected.)');
     }
     case 'whoami': {
       const viewer = await getViewer(api(cfg));
