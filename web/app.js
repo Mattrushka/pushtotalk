@@ -1,0 +1,799 @@
+// pushtotalk web client — static, no build step. Talks directly to the GitHub REST API.
+import {
+  GitHubApi, getViewer, parseSpace, spaceName, checkSpace, initSpace, createSpace, inviteMember, discoverSpaces,
+  listChannels, validateChannel, sendMessage, ChannelWatcher, getImage, IMAGE_TYPES, MAX_IMAGE_BYTES,
+} from '../core/ptt.js';
+
+const POLL_MS = 3000;
+const POLL_ERROR_MS = 15000;
+const MAX_IMAGE_DIM = 1600;
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+const $ = (id) => document.getElementById(id);
+
+function h(tag, attrs = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'class') el.className = v;
+    else if (k === 'html') el.innerHTML = v; // only ever used with escaped content (renderText)
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of children.flat()) if (c !== null && c !== undefined && c !== false) el.append(c);
+  return el;
+}
+
+const store = {
+  get(key, fallback = null) {
+    try { const v = localStorage.getItem(key); return v === null ? fallback : JSON.parse(v); } catch (_) { return fallback; }
+  },
+  set(key, value) {
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch (_) { /* private mode etc. */ }
+  },
+  del(key) { try { localStorage.removeItem(key); } catch (_) { /* ignore */ } },
+};
+
+let toastTimer;
+function toast(msg) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, 5000);
+}
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+/** Tiny, safe Markdown subset: ```code```, `code`, **bold**, *italic*, links, line breaks. */
+function renderText(text) {
+  const blocks = escapeHtml(text).split(/```/);
+  return blocks.map((part, i) => {
+    if (i % 2 === 1) return `<pre><code>${part.replace(/^\w*\n/, '')}</code></pre>`;
+    return part
+      .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+      .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/(^|[\s(])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+      .replace(/\bhttps?:\/\/[^\s<]+[^\s<.,;:!?)]/g, (url) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`)
+      .replace(/\n/g, '<br>');
+  }).join('');
+}
+
+/** One-line plain-text snippet (for reply quotes). */
+const snippet = (m) => (m.text || '📷 Image').replace(/[*`]/g, '').replace(/\s+/g, ' ').trim();
+
+function fmtTime(iso) {
+  const d = new Date(iso);
+  const sameDay = d.toDateString() === new Date().toDateString();
+  return sameDay
+    ? d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+function avatar(login, url) {
+  const el = h('div', { class: 'avatar', 'aria-hidden': 'true' }, (login || '?')[0].toUpperCase());
+  if (url) {
+    const img = h('img', { src: url, alt: '', loading: 'lazy' });
+    img.addEventListener('load', () => { el.textContent = ''; el.append(img); });
+  }
+  return el;
+}
+
+// The API base can only be overridden for local testing (fake server on localhost).
+function resolveApiUrl() {
+  const param = new URLSearchParams(location.search).get('api');
+  if (!param) return 'https://api.github.com';
+  const local = (host) => ['127.0.0.1', 'localhost'].includes(host);
+  try {
+    if (local(location.hostname) && local(new URL(param).hostname)) return param;
+  } catch (_) { /* invalid URL */ }
+  console.warn('Ignoring ?api= override: only allowed for localhost.');
+  return 'https://api.github.com';
+}
+const API_URL = resolveApiUrl();
+const TOKEN_KEY = API_URL === 'https://api.github.com' ? 'ptt.token' : `ptt.token@${API_URL}`;
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+const state = {
+  api: null,
+  viewer: null,
+  spaces: [],          // ["owner/repo", ...] — per GitHub user
+  space: null,         // "owner/repo"
+  spaceMeta: {},       // "owner/repo" -> { private, canWrite }
+  channels: [],        // [{ name, members }]
+  extraChannels: [],   // channels created locally but without messages yet
+  channel: null,
+  watcher: null,
+  messages: [],
+  replyTo: null,
+  image: null,         // { base64, mime, url, size }
+  pollTimer: null,
+  setup: { name: '', result: null, busy: false, error: null, notice: null },
+};
+
+const spacesKey = () => `ptt.spaces.${state.viewer.login}`;
+const lastKey = () => `ptt.last.${state.viewer.login}`;
+const imageCache = new Map(); // image path -> Promise<objectURL>
+
+// Keep the view pinned to the newest message unless the user scrolled up.
+let stickToBottom = true;
+$('messages').addEventListener('scroll', () => {
+  const box = $('messages');
+  stickToBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+});
+function scrollToBottomIfSticky() {
+  const box = $('messages');
+  if (stickToBottom) box.scrollTop = box.scrollHeight;
+}
+
+// ---------------------------------------------------------------------------
+// Auth
+// ---------------------------------------------------------------------------
+
+async function signIn(token) {
+  const api = new GitHubApi({ token, baseUrl: API_URL });
+  const viewer = await getViewer(api);
+  state.api = api;
+  state.viewer = viewer;
+  store.set(TOKEN_KEY, token);
+  state.spaces = store.get(spacesKey(), []);
+  state.spaceMeta = store.get(`${spacesKey()}.meta`, {});
+  $('login').hidden = true;
+  $('app').hidden = false;
+  $('viewer').replaceChildren(avatar(viewer.login, viewer.avatarUrl), h('span', {}, viewer.login));
+  renderSpaces();
+  const last = store.get(lastKey(), {});
+  if (last.space && state.spaces.includes(last.space)) await selectSpace(last.space, last.channel);
+  else if (state.spaces[0]) await selectSpace(state.spaces[0]);
+  else openSetup('');
+}
+
+function signOut() {
+  stopPolling();
+  store.del(TOKEN_KEY);
+  location.reload();
+}
+
+$('login-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const btn = e.submitter || e.target.querySelector('button');
+  btn.disabled = true;
+  $('login-error').textContent = '';
+  try {
+    await signIn($('token').value.trim());
+  } catch (err) {
+    $('login-error').textContent = err.status === 401 ? 'That token was rejected by GitHub.' : err.message;
+  } finally {
+    btn.disabled = false;
+  }
+});
+$('logout').addEventListener('click', signOut);
+if (API_URL !== 'https://api.github.com') {
+  $('demo-hint').hidden = false;
+  document.querySelectorAll('[data-demo-token]').forEach((b) => b.addEventListener('click', () => {
+    $('token').value = b.dataset.demoToken;
+    $('login-form').requestSubmit();
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// Spaces
+// ---------------------------------------------------------------------------
+
+function saveSpaces() {
+  store.set(spacesKey(), state.spaces);
+  store.set(`${spacesKey()}.meta`, state.spaceMeta);
+}
+
+function renderSpaces() {
+  $('spaces').replaceChildren(...state.spaces.map((name) => {
+    const meta = state.spaceMeta[name] || {};
+    return h('li', { class: name === state.space ? 'active' : '' },
+      h('button', { class: 'item', title: name, onclick: () => selectSpace(name) },
+        `${meta.private ? '🔒 ' : ''}${name}`,
+        meta.ready === false ? h('span', { class: 'tag' }, 'setup') : meta.canWrite === false ? h('span', { class: 'meta' }, 'read-only') : null),
+      h('button', { class: 'remove ghost', title: `Remove ${name} from your list`, 'aria-label': `Remove ${name}`, onclick: () => removeSpace(name) }, '×'));
+  }));
+}
+
+function registerSpace(info, ready) {
+  const name = info.fullName;
+  if (!state.spaces.includes(name)) state.spaces.push(name);
+  state.spaceMeta[name] = { private: info.private, canWrite: info.canWrite, ready, title: info.title };
+  saveSpaces();
+  renderSpaces();
+}
+
+/** Adding a repo always goes through the checklist; ready spaces open straight away. */
+async function addSpace(input) {
+  const name = spaceName(parseSpace(input));
+  await openSetup(name, { autoOpen: true });
+}
+
+// ---------------------------------------------------------------------------
+// Setup panel: check access, initialize, create repo, invite people
+// ---------------------------------------------------------------------------
+
+function showView(view) {
+  $('messages').hidden = view !== 'chat';
+  $('setup').hidden = view !== 'setup';
+  const meta = state.spaceMeta[state.space] || {};
+  $('composer').hidden = view !== 'chat' || meta.canWrite === false;
+  $('space-setup').hidden = view !== 'chat';
+}
+
+async function openSetup(name, { autoOpen = false } = {}) {
+  stopPolling();
+  state.watcher = null;
+  Object.assign(state.setup, { name, result: null, busy: false, error: null, notice: null });
+  setTitle('Space setup', name || 'Connect a repository or create a new one');
+  showView('setup');
+  closeNav();
+  renderSetup();
+  if (name) await runCheck(name, { autoOpen });
+}
+
+async function runCheck(name, { autoOpen = false } = {}) {
+  const su = state.setup;
+  Object.assign(su, { name, busy: true, error: null, result: null });
+  renderSetup();
+  try {
+    const result = await checkSpace(state.api, parseSpace(name), { viewerLogin: state.viewer.login });
+    su.result = result;
+    if (result.info) {
+      su.name = result.info.fullName;
+      registerSpace(result.info, result.ready);
+      setTitle('Space setup', su.name);
+    }
+    if (result.ready && autoOpen) {
+      su.busy = false;
+      await selectSpace(result.info.fullName);
+      return;
+    }
+  } catch (err) {
+    su.error = err.message;
+  }
+  su.busy = false;
+  renderSetup();
+}
+
+async function setupAction(fn) {
+  const su = state.setup;
+  Object.assign(su, { busy: true, error: null, notice: null });
+  renderSetup();
+  try {
+    await fn();
+  } catch (err) {
+    su.error = err.message;
+  }
+  su.busy = false;
+  renderSetup();
+}
+
+const CHECK_ICON = { ok: '✓', warn: '!', fail: '✕' };
+
+function renderSetup() {
+  const su = state.setup;
+  const r = su.result;
+  const info = r && r.info;
+  const busy = su.busy;
+
+  const checkCard = h('div', { class: 'setup-card' },
+    h('div', {},
+      h('h2', {}, 'Connect a repository'),
+      h('p', { class: 'muted' }, 'Any repository you can write to works. Private ones keep the chat private.')),
+    h('form', {
+      class: 'setup-row',
+      onsubmit: (e) => {
+        e.preventDefault();
+        try { runCheck(spaceName(parseSpace($('setup-repo').value)), { autoOpen: false }); } catch (err) { su.error = err.message; renderSetup(); }
+      },
+    },
+    h('input', { id: 'setup-repo', type: 'text', value: su.name, placeholder: 'owner/repo or https://github.com/owner/repo', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Repository' }),
+    h('button', { id: 'setup-check', class: 'primary', type: 'submit', disabled: busy }, busy && !r ? 'Checking…' : 'Check')),
+    r ? h('ul', { class: 'checklist', id: 'setup-checks' }, r.checks.map((c) => h('li', { class: `check ${c.level}`, 'data-check': c.id },
+      h('span', { class: 'check-icon', 'aria-label': c.level }, CHECK_ICON[c.level]),
+      h('div', {}, h('strong', {}, c.label), c.detail ? h('p', { class: 'muted' }, c.detail) : null)))) : null,
+
+    // Initialize
+    info && !info.initialized && info.canWrite ? h('form', {
+      class: 'setup-row',
+      onsubmit: (e) => {
+        e.preventDefault();
+        const title = $('setup-title').value;
+        setupAction(async () => {
+          await initSpace(state.api, { owner: info.owner, repo: info.repo }, { title });
+          await runCheck(info.fullName, { autoOpen: false });
+          state.setup.notice = `${info.fullName} is ready. Invite people below or open the chat.`;
+        });
+      },
+    },
+    h('input', { id: 'setup-title', type: 'text', value: info.repo, placeholder: 'Space name', 'aria-label': 'Space name' }),
+    h('button', { id: 'setup-init', class: 'primary', type: 'submit', disabled: busy }, 'Initialize space')) : null,
+
+    // Ready / retry
+    r ? h('div', { class: 'setup-row' },
+      r.ready ? h('button', { id: 'setup-open', class: 'primary', type: 'button', onclick: () => selectSpace(info.fullName) }, 'Open chat') : null,
+      h('button', { id: 'setup-recheck', class: 'ghost small-btn', type: 'button', disabled: busy, onclick: () => runCheck(su.name) }, 'Re-check'),
+      info && state.spaces.includes(info.fullName) ? h('button', {
+        class: 'ghost small-btn', type: 'button', onclick: () => { removeSpace(info.fullName); openSetup(''); },
+      }, 'Remove from my list') : null) : null,
+    su.notice ? h('p', { class: 'notice', role: 'status' }, su.notice) : null,
+    su.error ? h('p', { class: 'error', role: 'alert' }, su.error) : null);
+
+  // Invite people (admins of an initialized space)
+  const inviteCard = info && info.initialized && info.isAdmin ? h('div', { class: 'setup-card' },
+    h('div', {},
+      h('h3', {}, `Invite people to ${info.fullName}`),
+      h('p', { class: 'muted' }, 'Adds them as collaborators with write access. They get an email invitation and must accept it. ' +
+        'Because they are collaborators, they need a classic token with the "repo" scope (fine-grained tokens can\'t write to repos they don\'t own).')),
+    h('form', {
+      class: 'setup-row',
+      onsubmit: (e) => {
+        e.preventDefault();
+        const login = $('setup-invite').value;
+        setupAction(async () => {
+          const res = await inviteMember(state.api, { owner: info.owner, repo: info.repo }, login);
+          state.setup.notice = res === 'invited'
+            ? `Invited ${login.replace(/^@/, '')}. They can accept at github.com/${info.fullName}/invitations.`
+            : `${login.replace(/^@/, '')} already has access.`;
+          $('setup-invite').value = '';
+        });
+      },
+    },
+    h('input', { id: 'setup-invite', type: 'text', placeholder: 'GitHub username', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'GitHub username' }),
+    h('button', { id: 'setup-invite-btn', class: 'primary', type: 'submit', disabled: busy }, 'Invite'))) : null;
+
+  // Create a new repository
+  const createCard = h('div', { class: 'setup-card' },
+    h('div', {},
+      h('h3', {}, 'Or create a new repository for chatting'),
+      h('p', { class: 'muted' }, 'Creates the repository under your account and initializes it in one step.')),
+    h('form', {
+      class: 'setup-row',
+      onsubmit: (e) => {
+        e.preventDefault();
+        const name = $('setup-create-name').value.trim();
+        const priv = $('setup-create-private').checked;
+        setupAction(async () => {
+          const created = await createSpace(state.api, { name, viewerLogin: state.viewer.login, private: priv });
+          await runCheck(created.fullName, { autoOpen: false });
+          state.setup.notice = `Created ${created.fullName}. Invite people or open the chat.`;
+        });
+      },
+    },
+    h('input', { id: 'setup-create-name', type: 'text', placeholder: 'repository-name', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'New repository name' }),
+    h('label', { class: 'checkbox' }, h('input', { id: 'setup-create-private', type: 'checkbox', checked: true }), 'Private'),
+    h('button', { id: 'setup-create', class: 'ghost small-btn', type: 'submit', disabled: busy }, 'Create space')),
+    h('p', { class: 'muted small' }, 'Needs a classic token with the "repo" scope, or a fine-grained token with Administration → "Read and write" on all repositories. ' +
+      'Otherwise create the repo on github.com/new and connect it above.'));
+
+  $('setup').replaceChildren(h('div', { class: 'setup-inner' }, checkCard, inviteCard, createCard));
+}
+
+function removeSpace(name) {
+  state.spaces = state.spaces.filter((s) => s !== name);
+  delete state.spaceMeta[name];
+  saveSpaces();
+  if (state.space === name) {
+    state.space = null;
+    stopPolling();
+    if (state.spaces[0]) selectSpace(state.spaces[0]);
+    else { $('channels-section').hidden = true; openSetup(''); }
+  }
+  renderSpaces();
+}
+
+$('add-space').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const input = $('add-space-input');
+  try {
+    await addSpace(input.value);
+    input.value = '';
+  } catch (err) { toast(err.message); }
+});
+
+$('new-space').addEventListener('click', () => openSetup(''));
+$('space-setup').addEventListener('click', () => openSetup(state.space));
+
+$('discover').addEventListener('click', async () => {
+  const dialog = $('discover-dialog');
+  const list = $('discover-list');
+  list.replaceChildren(h('li', { class: 'muted' }, h('span', { class: 'item' }, 'Loading…')));
+  dialog.showModal();
+  try {
+    const repos = await discoverSpaces(state.api);
+    if (!repos.length) {
+      list.replaceChildren(h('li', { class: 'muted' }, 'No repositories visible to this token.'));
+      return;
+    }
+    list.replaceChildren(...repos.map((r) => h('li', {},
+      h('button', {
+        class: 'item',
+        onclick: async () => { dialog.close(); try { await addSpace(r.fullName); } catch (err) { toast(err.message); } },
+      }, `${r.private ? '🔒 ' : ''}${r.fullName}`,
+      r.isSpace ? h('span', { class: 'meta' }, '· space') : null,
+      r.canWrite ? null : h('span', { class: 'meta' }, '· read-only')))));
+  } catch (err) {
+    list.replaceChildren(h('li', { class: 'error' }, err.message));
+  }
+});
+document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => b.closest('dialog').close()));
+
+// ---------------------------------------------------------------------------
+// Channels
+// ---------------------------------------------------------------------------
+
+async function selectSpace(name, channel) {
+  state.space = name;
+  state.channels = [];
+  state.extraChannels = [];
+  renderSpaces();
+  closeNav();
+  if ((state.spaceMeta[name] || {}).ready === false) {
+    $('channels-section').hidden = true;
+    return openSetup(name, { autoOpen: true });
+  }
+  $('channels-section').hidden = false;
+  try {
+    state.channels = await listChannels(state.api, parseSpace(name));
+  } catch (err) {
+    toast(err.message);
+  }
+  const names = state.channels.map((c) => c.name);
+  const target = channel && names.includes(channel) ? channel : names.includes('general') ? 'general' : names[0] || 'general';
+  if (!names.includes(target)) state.extraChannels.push(target);
+  renderChannels();
+  selectChannel(target);
+}
+
+function renderChannels() {
+  const all = [...state.channels];
+  for (const c of state.extraChannels) if (!all.some((x) => x.name === c)) all.push({ name: c, members: [] });
+  all.sort((a, b) => a.name.localeCompare(b.name));
+  $('channels').replaceChildren(...all.map((c) => h('li', { class: c.name === state.channel ? 'active' : '' },
+    h('button', { class: 'item', onclick: () => selectChannel(c.name) },
+      `# ${c.name}`, c.members.length ? h('span', { class: 'meta' }, String(c.members.length)) : null))));
+}
+
+$('add-channel').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const input = $('add-channel-input');
+  const name = input.value.trim().toLowerCase().replace(/\s+/g, '-');
+  try {
+    validateChannel(name);
+  } catch (err) { return toast(err.message); }
+  input.value = '';
+  if (!state.extraChannels.includes(name)) state.extraChannels.push(name);
+  selectChannel(name);
+});
+
+function setTitle(title, sub) {
+  $('chat-title').textContent = title;
+  $('chat-sub').textContent = sub;
+}
+
+function selectChannel(name) {
+  stopPolling();
+  state.channel = name;
+  state.messages = [];
+  state.replyTo = null;
+  stickToBottom = true;
+  state.watcher = new ChannelWatcher(state.api, parseSpace(state.space), name);
+  store.set(lastKey(), { space: state.space, channel: name });
+  renderChannels();
+  const meta = state.spaceMeta[state.space] || {};
+  setTitle(`# ${name}`, `${meta.private ? '🔒 ' : ''}${state.space} · branches chat/${name}/*`);
+  showView('chat');
+  renderReplyBar();
+  renderEmpty('Loading…');
+  closeNav();
+  poll();
+}
+
+// ---------------------------------------------------------------------------
+// Polling + rendering messages
+// ---------------------------------------------------------------------------
+
+function stopPolling() {
+  clearTimeout(state.pollTimer);
+  state.pollTimer = null;
+}
+
+async function poll() {
+  stopPolling();
+  const watcher = state.watcher;
+  if (!watcher) return;
+  let delay = POLL_MS;
+  try {
+    const { changed, messages } = await watcher.poll();
+    if (watcher !== state.watcher) return; // channel switched meanwhile
+    if (changed || !state.messages.length) {
+      state.messages = messages;
+      renderMessages();
+      if (changed) refreshChannelsQuietly();
+    }
+    const rl = state.api.rateLimit;
+    $('status').textContent = rl ? `API ${rl.remaining}/${rl.limit}` : '';
+  } catch (err) {
+    if (watcher !== state.watcher) return;
+    $('status').textContent = 'offline – retrying';
+    if (err.status === 401) return signOut();
+    delay = POLL_ERROR_MS;
+  }
+  if (watcher === state.watcher) {
+    state.pollTimer = setTimeout(() => (document.hidden ? null : poll()), delay);
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && state.watcher) poll();
+});
+
+async function refreshChannelsQuietly() {
+  try {
+    state.channels = await listChannels(state.api, parseSpace(state.space));
+    state.extraChannels = state.extraChannels.filter((c) => !state.channels.some((x) => x.name === c));
+    renderChannels();
+  } catch (_) { /* ignore */ }
+}
+
+function renderEmpty(text) {
+  $('messages').replaceChildren(h('p', { class: 'empty' }, text));
+}
+
+function loadImage(path) {
+  if (!imageCache.has(path)) {
+    imageCache.set(path, getImage(state.api, parseSpace(state.space), path).then(({ bytes, mime }) =>
+      URL.createObjectURL(new Blob([bytes], { type: mime }))));
+  }
+  return imageCache.get(path);
+}
+
+function renderMessages() {
+  const box = $('messages');
+  if (!state.messages.length) {
+    return renderEmpty(`No messages in #${state.channel} yet. Say hello — your message becomes a commit on chat/${state.channel}/${state.viewer.login}.`);
+  }
+  const byId = new Map(state.messages.map((m) => [m.sha, m]));
+  let prev = null;
+  const nodes = state.messages.map((m) => {
+    const grouped = prev && prev.author === m.author && !m.replyTo
+      && new Date(m.date) - new Date(prev.date) < 5 * 60 * 1000;
+    prev = m;
+    return messageNode(m, byId, !grouped);
+  });
+  box.replaceChildren(...nodes);
+  scrollToBottomIfSticky();
+}
+
+function messageNode(m, byId, first) {
+  const parent = m.replyTo ? byId.get(m.replyTo) : null;
+  const body = h('div', { class: 'msg-body' });
+  if (m.replyTo) {
+    body.append(h('div', {
+      class: 'quote',
+      title: 'Jump to message',
+      onclick: () => jumpTo(m.replyTo),
+    }, parent ? `↪ ${parent.author}: ${snippet(parent)}` : `↪ ${m.replyTo.slice(0, 7)}`));
+  }
+  if (m.text) body.append(h('p', { html: renderText(m.text) }));
+  if (m.image) {
+    const slot = h('div', { class: 'attachment' }, h('div', { class: 'loading' }));
+    const failed = () => slot.replaceChildren(h('span', { class: 'muted' }, '⚠︎ image could not be loaded'));
+    loadImage(m.image).then((url) => {
+      const img = h('img', { src: url, alt: `Image from ${m.author}`, onclick: () => window.open(url, '_blank') });
+      // Swap in only once decoded, so the layout height is final before we re-pin the scroll.
+      img.addEventListener('load', () => { slot.replaceChildren(img); scrollToBottomIfSticky(); });
+      img.addEventListener('error', failed);
+    }).catch(failed);
+    body.append(slot);
+  }
+
+  return h('article', { class: `msg${first ? ' first' : ''}`, id: `m-${m.sha}` },
+    avatar(m.author, m.avatarUrl),
+    first ? h('div', { class: 'msg-head' },
+      h('span', { class: 'author' }, m.author),
+      h('time', { datetime: m.date, title: new Date(m.date).toLocaleString() }, fmtTime(m.date)),
+      h('span', { class: 'sha', title: m.sha }, m.sha.slice(0, 7)),
+      m.spoofed ? h('span', { class: 'badge', title: `Written by ${m.author} onto ${m.branchUser}'s branch` }, `⚠︎ on ${m.branchUser}'s branch`) : null) : null,
+    body,
+    h('div', { class: 'msg-actions' },
+      h('button', { type: 'button', onclick: () => setReply(m) }, 'Reply')));
+}
+
+function jumpTo(sha) {
+  const el = document.getElementById(`m-${sha}`);
+  if (!el) return toast('That message is not loaded.');
+  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  el.classList.remove('highlight');
+  void el.offsetWidth;
+  el.classList.add('highlight');
+}
+
+// ---------------------------------------------------------------------------
+// Composer
+// ---------------------------------------------------------------------------
+
+function setReply(m) {
+  state.replyTo = m;
+  renderReplyBar();
+  $('text').focus();
+}
+
+function renderReplyBar() {
+  const bar = $('reply-bar');
+  const m = state.replyTo;
+  bar.hidden = !m;
+  if (!m) return bar.replaceChildren();
+  bar.replaceChildren(
+    h('span', {}, `Replying to ${m.author}: ${snippet(m)}`),
+    h('button', { type: 'button', class: 'ghost icon', 'aria-label': 'Cancel reply', onclick: () => { state.replyTo = null; renderReplyBar(); } }, '✕'));
+}
+
+function renderImageBar() {
+  const bar = $('image-bar');
+  const img = state.image;
+  bar.hidden = !img;
+  if (!img) return bar.replaceChildren();
+  bar.replaceChildren(
+    h('img', { src: img.url, alt: 'Attachment preview' }),
+    h('span', {}, `${img.mime.split('/')[1].toUpperCase()} · ${(img.size / 1024).toFixed(0)} KB`),
+    h('button', { type: 'button', class: 'ghost icon', 'aria-label': 'Remove image', onclick: clearImage }, '✕'));
+}
+
+function clearImage() {
+  if (state.image) URL.revokeObjectURL(state.image.url);
+  state.image = null;
+  renderImageBar();
+}
+
+const blobToBase64 = (blob) => new Promise((resolve, reject) => {
+  const r = new FileReader();
+  r.onload = () => resolve(String(r.result).split(',')[1]);
+  r.onerror = () => reject(r.error);
+  r.readAsDataURL(blob);
+});
+
+const canvasToBlob = (canvas, type, quality) => new Promise((resolve) => canvas.toBlob(resolve, type, quality));
+
+/** Downscale/compress so images stay small in the repo (max 1600px, ≤ 2 MB). */
+async function prepareImage(file) {
+  if (!IMAGE_TYPES[file.type]) throw new Error('Only PNG, JPEG, GIF and WebP images are supported.');
+  // Keep GIFs (animation) and already-small images untouched.
+  if (file.type === 'image/gif') {
+    if (file.size > MAX_IMAGE_BYTES) throw new Error('GIFs must be under 2 MB.');
+    return file;
+  }
+  const bitmap = await createImageBitmap(file);
+  const fits = Math.max(bitmap.width, bitmap.height) <= MAX_IMAGE_DIM;
+  if (fits && file.size <= 400 * 1024) return file;
+
+  let scale = Math.min(1, MAX_IMAGE_DIM / Math.max(bitmap.width, bitmap.height));
+  for (let i = 0; i < 6; i++) {
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff'; // JPEG has no alpha
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    for (const q of [0.85, 0.7, 0.55]) {
+      const blob = await canvasToBlob(canvas, 'image/jpeg', q);
+      if (blob && blob.size <= MAX_IMAGE_BYTES) return blob;
+    }
+    scale *= 0.7;
+  }
+  throw new Error('Could not compress the image below 2 MB.');
+}
+
+async function attachFile(file) {
+  if (!file) return;
+  try {
+    const blob = await prepareImage(file);
+    clearImage();
+    state.image = { base64: await blobToBase64(blob), mime: blob.type, size: blob.size, url: URL.createObjectURL(blob) };
+    renderImageBar();
+    $('text').focus();
+  } catch (err) { toast(err.message); }
+}
+
+$('attach').addEventListener('click', () => $('file').click());
+$('file').addEventListener('change', (e) => { attachFile(e.target.files[0]); e.target.value = ''; });
+
+$('text').addEventListener('paste', (e) => {
+  const item = [...(e.clipboardData && e.clipboardData.items || [])].find((i) => i.type.startsWith('image/'));
+  if (item) { e.preventDefault(); attachFile(item.getAsFile()); }
+});
+
+const chat = $('chat');
+let dragDepth = 0;
+chat.addEventListener('dragenter', (e) => {
+  if (![...e.dataTransfer.types].includes('Files') || $('composer').hidden) return;
+  dragDepth++;
+  $('drop').hidden = false;
+});
+chat.addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; $('drop').hidden = true; } });
+chat.addEventListener('dragover', (e) => e.preventDefault());
+chat.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  $('drop').hidden = true;
+  if (!$('composer').hidden) attachFile([...e.dataTransfer.files].find((f) => f.type.startsWith('image/')));
+});
+
+const textarea = $('text');
+textarea.addEventListener('input', () => {
+  textarea.style.height = 'auto';
+  textarea.style.height = `${textarea.scrollHeight}px`;
+});
+textarea.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    $('composer').requestSubmit();
+  }
+});
+
+$('composer').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const text = textarea.value.trim();
+  if (!text && !state.image) return;
+  const btn = $('send');
+  btn.disabled = true;
+  btn.textContent = 'Sending…';
+  try {
+    await sendMessage(state.api, parseSpace(state.space), {
+      me: state.viewer.login,
+      channel: state.channel,
+      text,
+      replyTo: state.replyTo ? state.replyTo.sha : null,
+      image: state.image ? { base64: state.image.base64, mime: state.image.mime } : null,
+    });
+    textarea.value = '';
+    textarea.style.height = 'auto';
+    state.replyTo = null;
+    renderReplyBar();
+    clearImage();
+    stickToBottom = true;
+    await poll();
+    scrollToBottomIfSticky();
+  } catch (err) {
+    toast(err.status === 403 || err.status === 404
+      ? `Sending failed: your token can't write to ${state.space}. (${err.message})`
+      : `Sending failed: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Send';
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Mobile nav + boot
+// ---------------------------------------------------------------------------
+
+function closeNav() { $('app').classList.remove('nav-open'); }
+$('menu').addEventListener('click', () => $('app').classList.toggle('nav-open'));
+$('messages').addEventListener('click', closeNav);
+
+(async function boot() {
+  const token = store.get(TOKEN_KEY);
+  if (token) {
+    try { await signIn(token); return; } catch (err) {
+      if (err.status === 401) store.del(TOKEN_KEY);
+      $('login-error').textContent = err.status === 401 ? 'Your saved token expired. Sign in again.' : err.message;
+    }
+  }
+  $('login').hidden = false;
+  $('token').focus();
+})();
+
+// Expose for debugging in the console.
+window.ptt = { state, spaceName };

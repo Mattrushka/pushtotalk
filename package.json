@@ -1,0 +1,19 @@
+{
+  "name": "pushtotalk",
+  "version": "0.1.0",
+  "description": "A messenger that uses a GitHub repository as its backend: every message is a commit.",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "ptt": "cli/ptt.mjs"
+  },
+  "engines": {
+    "node": ">=14.17"
+  },
+  "scripts": {
+    "test": "node test/core.test.mjs && node test/csp.test.mjs",
+    "web": "node scripts/serve.mjs",
+    "demo": "node scripts/demo.mjs",
+    "fake": "node test/fake-server.mjs"
+  }
+}

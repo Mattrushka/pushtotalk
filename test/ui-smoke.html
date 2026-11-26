@@ -1,0 +1,159 @@
+<!doctype html>
+<!--
+  Browser smoke test for the web client against the fake API.
+    1. node test/fake-server.mjs           (http://127.0.0.1:8787)
+    2. npm run web                          (http://127.0.0.1:5173)
+    3. open http://127.0.0.1:5173/test/ui-smoke.html   (?mode=view&w=390 just shows the app at that width; ?api=… for another fake port)
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>pushtotalk UI smoke test</title>
+  <style>body { margin: 0; font: 13px/1.4 monospace; } iframe { border: 0; display: block; } #log { padding: 8px; white-space: pre-wrap; }</style>
+</head>
+<body>
+<script>
+  const params = new URLSearchParams(location.search);
+  const API = params.get('api') || 'http://127.0.0.1:8787';
+  localStorage.clear();
+  localStorage.setItem(`ptt.token@${API}`, JSON.stringify('tok-alice'));
+  if (params.get('mode') === 'view') {
+    localStorage.setItem('ptt.spaces.alice', JSON.stringify(['alice/team-chat', 'alice/notes', 'carol/news']));
+    localStorage.setItem('ptt.spaces.alice.meta', JSON.stringify({ 'alice/team-chat': { private: true, canWrite: true, ready: true }, 'alice/notes': { private: true, canWrite: true, ready: false }, 'carol/news': { private: false, canWrite: false, ready: false } }));
+    if (params.get('space')) localStorage.setItem('ptt.last.alice', JSON.stringify({ space: params.get('space') }));
+  }
+  document.write(`<iframe id="f" src="/web/?api=${encodeURIComponent(API)}" width="${params.get('w') || 1200}" height="${params.get('h') || 780}"></iframe><pre id="log"></pre>`);
+</script>
+<script>
+  const out = document.getElementById('log');
+  const log = (s) => { out.textContent += s + '\n'; };
+  const until = async (fn, what, ms = 8000) => {
+    const end = Date.now() + ms;
+    for (;;) {
+      const v = fn();
+      if (v) return v;
+      if (Date.now() > end) throw new Error(`timeout waiting for: ${what}`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  };
+
+  document.getElementById('f').addEventListener('load', async () => {
+    if (params.get('mode') === 'view') return;
+    const f = document.getElementById('f');
+    const w = f.contentWindow;
+    const d = f.contentDocument;
+    const $ = (sel) => d.querySelector(sel);
+    const $$ = (sel) => [...d.querySelectorAll(sel)];
+    w.confirm = () => true;
+    try {
+      await until(() => !$('#app').hidden, 'sign-in');
+      log('PASS signed in with saved token as ' + $('#viewer').textContent);
+
+      $('#add-space-input').value = 'https://github.com/alice/team-chat';
+      $('#add-space').requestSubmit();
+      await until(() => $$('.msg').length >= 4, 'seeded messages');
+      log(`PASS added private space; ${$$('.msg').length} messages in ${$('#chat-title').textContent}`);
+      log('PASS space list: ' + $$('#spaces .item').map((b) => b.textContent).join(', '));
+      log('PASS channels: ' + $$('#channels .item').map((b) => b.textContent).join(', '));
+
+      await until(() => $('.attachment img') && $('.attachment img').naturalWidth > 0, 'image attachment to render');
+      log(`PASS image attachment rendered (${$('.attachment img').naturalWidth}x${$('.attachment img').naturalHeight})`);
+      await until(() => $('.quote'), 'reply quote');
+      log('PASS reply quote: ' + $('.quote').textContent);
+      if (!$('.msg-body strong') || !$('.msg-body code')) throw new Error('markdown not rendered');
+      log('PASS markdown: <strong> and <code> rendered');
+
+      // Reply with text + pasted image
+      $$('.msg-actions button')[0].click();
+      await until(() => !$('#reply-bar').hidden, 'reply bar');
+      const canvas = d.createElement('canvas');
+      canvas.width = 120; canvas.height = 80;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#e4572e'; ctx.fillRect(0, 0, 120, 80);
+      ctx.fillStyle = '#fff'; ctx.font = 'bold 20px sans-serif'; ctx.fillText('UI test', 18, 48);
+      const blob = await new Promise((r) => canvas.toBlob(r, 'image/png'));
+      const dt = new w.DataTransfer();
+      dt.items.add(new w.File([blob], 'paste.png', { type: 'image/png' }));
+      $('#text').dispatchEvent(new w.ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+      await until(() => !$('#image-bar').hidden, 'pasted image preview');
+      log('PASS pasted image preview: ' + $('#image-bar span').textContent);
+
+      const before = $$('.msg').length;
+      $('#text').value = 'Hello from the **UI smoke test**';
+      $('#composer').requestSubmit();
+      await until(() => $$('.msg').length > before, 'sent message to appear');
+      const last = $$('.msg').pop();
+      if (!last.querySelector('.quote')) throw new Error('sent message has no reply quote');
+      await until(() => last.querySelector('.attachment img') && last.querySelector('.attachment img').naturalWidth > 0, 'sent image to render');
+      log('PASS sent reply with image; composer cleared: ' + ($('#text').value === '' && $('#image-bar').hidden && $('#reply-bar').hidden));
+
+      // New channel, first message creates the branch
+      $('#add-channel-input').value = 'Release Plan';
+      $('#add-channel').requestSubmit();
+      await until(() => $('#chat-title').textContent === '# release-plan', 'new channel selected');
+      $('#text').value = 'First message in a new channel';
+      $('#composer').requestSubmit();
+      await until(() => $$('.msg').length === 1, 'first message in new channel');
+      log('PASS created channel #release-plan by sending its first message');
+
+      const checks = () => Object.fromEntries($$('#setup-checks li').map((li) => [li.dataset.check, li.className.replace('check ', '')]));
+      const setupShown = () => !$('#setup').hidden;
+
+      // Uninitialized private repo → setup panel → Initialize
+      $('#add-space-input').value = 'alice/notes';
+      $('#add-space').requestSubmit();
+      await until(() => setupShown() && $('#setup-init'), 'setup panel with Initialize button');
+      log('PASS uninitialized repo opens setup: ' + JSON.stringify(checks()));
+      $('#setup-title').value = 'Alice notes';
+      $('#setup-init').click();
+      await until(() => $('#setup-open') && checks().init === 'ok', 'initialized');
+      log('PASS initialized via panel: ' + JSON.stringify(checks()) + ' · notice: ' + $('.notice').textContent);
+      $('#setup-open').click();
+      await until(() => !setupShown() && $('.empty') && $('#chat-sub').textContent.includes('alice/notes'), 'chat opened');
+      log('PASS "Open chat" → empty channel view');
+
+      // Not found
+      d.getElementById('new-space').click();
+      await until(() => setupShown() && $('#setup-repo'), 'blank setup panel');
+      $('#setup-repo').value = 'nobody/nothing';
+      $('#setup-check').closest('form').requestSubmit();
+      await until(() => checks().found === 'fail', 'not-found check');
+      log('PASS not found → ' + $('#setup-checks li p').textContent.slice(0, 70) + '…');
+
+      // Public + read-only
+      $('#setup-repo').value = 'carol/news';
+      $('#setup-check').closest('form').requestSubmit();
+      await until(() => checks().write, 'read-only checks');
+      const c = checks();
+      if (c.visibility !== 'warn' || c.write !== 'fail' || $('#setup-open')) throw new Error('unexpected: ' + JSON.stringify(c));
+      log('PASS public read-only repo: ' + JSON.stringify(c) + ', no "Open chat"');
+
+      // Create a new private space, then invite bob
+      $('#setup-create-name').value = 'family-chat';
+      $('#setup-create').closest('form').requestSubmit();
+      await until(() => $('#setup-invite') && checks().init === 'ok', 'created space + invite form');
+      log('PASS created alice/family-chat: ' + JSON.stringify(checks()));
+      $('#setup-invite').value = '@bob';
+      $('#setup-invite-btn').closest('form').requestSubmit();
+      await until(() => $('.notice') && /Invited bob/.test($('.notice').textContent), 'invite notice');
+      log('PASS invite: ' + $('.notice').textContent);
+      $('#setup-invite').value = 'ghost-user';
+      $('#setup-invite-btn').closest('form').requestSubmit();
+      await until(() => $('#setup .error'), 'invite error');
+      log('PASS invite unknown user → ' + $('#setup .error').textContent);
+      log('PASS sidebar spaces: ' + $$('#spaces .item').map((b) => b.textContent).join(' | '));
+
+      // Switch back for the screenshot
+      $$('#spaces .item')[0].click();
+      await until(() => $$('.msg').length >= 5, 'back to team-chat');
+      if ($('#space-setup').hidden) throw new Error('Setup button missing in chat header');
+      log('PASS switched back to alice/team-chat');
+      log('ALL PASSED');
+    } catch (e) {
+      log('FAIL ' + e.message);
+    }
+    document.title = 'finished';
+  });
+</script>
+</body>
+</html>

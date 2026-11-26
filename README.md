@@ -1,0 +1,141 @@
+# pushtotalk
+
+A messenger that uses GitHub repositories as its backend: **every message is a commit**.
+Text + images, replies, channels, private repos. No server, no database, zero dependencies (Node ≥ 14.17).
+
+## How it works
+
+| Messenger | GitHub |
+|---|---|
+| Space | A repository (private repos work: access = GitHub collaborator rights) |
+| Channel | Branches `chat/<channel>/<login>` — one per participant, so sends never conflict |
+| Message | A commit on your branch. Text = commit message, metadata = git trailers |
+| Reply | `In-Reply-To: <sha>` trailer |
+| Image | Blob at `img/<blobSha>.<ext>` in the same commit (≤ 2 MB, compressed client-side) |
+
+```
+Exactly. Replies use an `In-Reply-To` trailer.
+
+Ptt-Channel: general
+In-Reply-To: 5059b66e…
+```
+
+Clients poll `git/matching-refs/heads/chat/<channel>/` with an ETag every 3 s. Unchanged → `304`
+(free for authenticated requests). Changed → only new commits of moved branches are fetched.
+
+A repository becomes a *space* once it contains `ptt.json`. Each user keeps their own list of spaces
+(web: per GitHub login in the browser; CLI: `~/.config/pushtotalk/config.json`).
+
+## Testing
+
+### 1. Demo — no GitHub needed (2 minutes)
+
+```sh
+npm run demo
+```
+
+Starts a fake GitHub API (in memory, nothing leaves your machine) plus the web app, and prints two URLs:
+
+- `http://127.0.0.1:5173/web/?api=…` → click **alice**
+- `http://localhost:5173/web/?api=…` → click **bob** (different origin = separate login, side by side)
+
+Try: add `alice/team-chat` (ready), `alice/notes` (empty → **Initialize space**), `carol/news`
+(public + read-only → warnings), `nobody/nothing` (not found), create a new space and invite `bob`,
+paste images, reply. Bob posts a ping every 30 s so you can watch polling. Restarting the demo resets all data.
+
+### 2. Real GitHub — your own private repo
+
+1. Create a private repo on GitHub (empty is fine), e.g. `you/pushtotalk-test`.
+2. Create a token (see below).
+3. `npm run web` → open http://127.0.0.1:5173/web/ → paste the token.
+4. **Set up / create a space…** → enter the repo → **Check**. The checklist shows what's missing;
+   click **Initialize space**, then **Open chat**.
+5. Open a second window for the CLI side:
+   ```sh
+   node cli/ptt.mjs login <token>
+   node cli/ptt.mjs space add you/pushtotalk-test
+   node cli/ptt.mjs watch general
+   ```
+   Send in the browser, watch it arrive in the terminal (and vice versa with `ptt send general "hi"`).
+6. Look at the repo on github.com: branches `chat/general/<you>`, one commit per message.
+
+### 3. Two people
+
+The repo owner invites the other person (**Setup** button in the chat header → *Invite people*, or
+`ptt space invite you/pushtotalk-test their-login`, or GitHub → Settings → Collaborators).
+They accept the invitation at `github.com/you/pushtotalk-test/invitations`, sign in with **their own** token
+(a classic one, see below) and add the repo.
+
+### Automated
+
+```sh
+npm test                                          # 15 core tests (in-memory fake GitHub) + 5 CSP checks
+npm run demo   # then open http://127.0.0.1:5173/test/ui-smoke.html   (browser smoke test, ~20 checks)
+```
+
+## Tokens
+
+| Who | Token |
+|---|---|
+| **Repo owner** | [Fine-grained token](https://github.com/settings/personal-access-tokens/new): Repository access → only the chat repos; Permissions → **Contents: Read and write** |
+| **Invited collaborator** | [Classic token](https://github.com/settings/tokens/new?scopes=repo&description=pushtotalk) with the **`repo`** scope, or the output of `gh auth token`. Fine-grained tokens can't write to repos you don't own. |
+| Optional: create repos / invite from the app | Classic `repo` scope, or fine-grained with **Administration: Read and write** (all repositories). Otherwise do these two steps on github.com. |
+
+The setup checklist verifies write access with a tiny test upload (an unreferenced git object — nothing is committed).
+Tokens are stored in the browser's localStorage / the CLI config file (mode 600) and sent only to api.github.com.
+
+## CLI
+
+```sh
+node cli/ptt.mjs help                     # `npm link` makes it available as `ptt`
+ptt login <token>                         # or PTT_TOKEN / GITHUB_TOKEN env, or `gh auth login`
+ptt space discover                        # repos you can access (🔒 = private)
+ptt space check owner/repo                # checklist
+ptt space add owner/repo --init           # check, initialize if needed, add
+ptt space create my-chat                  # new private repo, initialized
+ptt space invite owner/repo some-user
+ptt send general "hello" --image pic.png --reply <sha>
+ptt watch general
+```
+
+## Deployment (GitHub Pages)
+
+The web client is static and talks only to `api.github.com`, so it needs no server: chat data lives in the
+space repos, the client lives once on Pages. `.github/workflows/pages.yml` runs `npm test` on every push and PR
+and deploys `web/` + `core/` from `main` to `https://<user>.github.io/<repo>/web/` (the site root redirects there).
+
+One-time setup: repo **Settings → Pages → Source: GitHub Actions**
+(or `gh api -X POST repos/OWNER/REPO/pages -f build_type=workflow`).
+Pages on a private repo needs a paid GitHub plan; the client code contains no secrets, so a public repo is fine.
+Custom domain: Settings → Pages → Custom domain, then the URL is `https://chat.example.com/web/`.
+
+**Security model.** The token sits in the page's localStorage, so the page must never run foreign code.
+`web/index.html` carries a strict Content-Security-Policy as `<meta>` (Pages can't set headers): scripts and
+styles only from the site itself, network only to `api.github.com`, images only `blob:` + GitHub avatars,
+no form submissions (a failed JS submit can't leak the token into a URL). `test/csp.test.mjs` guards it.
+`npm run web` / `npm run demo` widen `connect-src` to localhost for the fake API; nothing else changes.
+No third-party scripts, ever — keep the zero-dependency rule.
+
+## Files
+
+```
+core/ptt.js          GitHub client, spaces (check/init/create/invite), channels, messages, ChannelWatcher
+web/                 static web client (index.html, app.js, style.css)
+cli/                 command-line client (+ fetch shim for Node < 18)
+scripts/serve.mjs    static server for web/ (127.0.0.1 + localhost)
+scripts/demo.mjs     fake GitHub + web server in one command
+test/                core + CSP tests, in-memory fake GitHub, fake server, browser smoke test
+.github/workflows/   test + deploy to GitHub Pages
+```
+
+The web client's `?api=` override is only honoured when both the page and the API are on localhost.
+
+## Limits (by design)
+
+- **Permanent history.** Deleting a message means rewriting the branch; GitHub may keep cached copies.
+- **Latency** 1–5 s (polling). A webhook relay would bring it under 1 s.
+- **Sending** is capped by GitHub's secondary rate limits (~80 content writes/min) — fine for humans.
+- **Collaborators need classic tokens.** A GitHub App would fix this properly (needs a tiny backend for OAuth).
+- **Authenticity:** commits are attributed to the token's GitHub account. A message someone writes onto
+  another person's branch is flagged (`⚠︎ on alice's branch`).
+- GitHub's Acceptable Use Policy applies — fine for personal/team use, not a consumer-scale messenger.

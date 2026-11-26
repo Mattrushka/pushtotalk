@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <!-- CSP: the GitHub token lives in localStorage, so no script may run except our own files, and
+       data may only go to api.github.com. GitHub Pages can't set headers, hence <meta> (must stay
+       before any other resource). scripts/serve.mjs widens connect-src for the local fake API. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: https://avatars.githubusercontent.com; connect-src https://api.github.com; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>pushtotalk</title>
+  <meta name="description" content="A messenger on top of GitHub repositories — every message is a commit.">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <!-- Login -->
+  <main id="login" class="login" hidden>
+    <form id="login-form" class="login-card">
+      <h1 class="brand">push<span>to</span>talk</h1>
+      <p class="muted">A messenger where every message is a commit in a GitHub repository.</p>
+      <label for="token">GitHub token</label>
+      <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_… or ghp_…" required>
+      <button type="submit" class="primary">Sign in</button>
+      <p id="demo-hint" class="demo-hint" hidden>Demo mode (local fake GitHub). Sign in as
+        <button type="button" class="link" data-demo-token="tok-alice">alice</button> or
+        <button type="button" class="link" data-demo-token="tok-bob">bob</button>.</p>
+      <p id="login-error" class="error" role="alert"></p>
+      <details class="help">
+        <summary>Which token do I need?</summary>
+        <p><a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Create a fine-grained token</a> with:</p>
+        <ul>
+          <li><b>Repository access:</b> only the repos you want to chat in (private repos included)</li>
+          <li><b>Contents:</b> Read and write</li>
+          <li><b>Metadata:</b> Read (default)</li>
+        </ul>
+        <p><b>Chatting in someone else's repo?</b> Fine-grained tokens can't write to repositories where you're only a collaborator. Use a <a href="https://github.com/settings/tokens/new?scopes=repo&amp;description=pushtotalk" target="_blank" rel="noopener">classic token with the <code>repo</code> scope</a>, or the output of <code>gh auth token</code>.</p>
+        <p>The token is stored only in this browser and sent only to api.github.com.</p>
+      </details>
+    </form>
+  </main>
+
+  <!-- App -->
+  <div id="app" class="app" hidden>
+    <aside id="sidebar" class="sidebar">
+      <header class="sidebar-head">
+        <span class="brand small">push<span>to</span>talk</span>
+        <button id="logout" class="link" title="Sign out">Sign out</button>
+      </header>
+      <div id="viewer" class="viewer"></div>
+
+      <section>
+        <h2>Spaces</h2>
+        <ul id="spaces" class="list"></ul>
+        <form id="add-space" class="inline-form">
+          <input id="add-space-input" placeholder="owner/repo" spellcheck="false" autocomplete="off" aria-label="Add a repository">
+          <button type="submit" class="ghost" title="Add space">Add</button>
+        </form>
+        <div class="sidebar-links">
+          <button id="discover" class="link">Browse my repositories…</button>
+          <button id="new-space" class="link">Set up / create a space…</button>
+        </div>
+      </section>
+
+      <section id="channels-section" hidden>
+        <h2>Channels</h2>
+        <ul id="channels" class="list"></ul>
+        <form id="add-channel" class="inline-form">
+          <input id="add-channel-input" placeholder="new-channel" spellcheck="false" autocomplete="off" aria-label="New channel">
+          <button type="submit" class="ghost" title="Create channel">+</button>
+        </form>
+      </section>
+    </aside>
+
+    <section class="chat" id="chat">
+      <header class="chat-head">
+        <button id="menu" class="ghost icon menu" aria-label="Menu">☰</button>
+        <div class="chat-title">
+          <strong id="chat-title">Select a space</strong>
+          <span id="chat-sub" class="muted"></span>
+        </div>
+        <span id="status" class="status muted" aria-live="polite"></span>
+        <button id="space-setup" class="ghost small-btn" title="Check access, initialize, invite people" hidden>Setup</button>
+      </header>
+
+      <div id="messages" class="messages" aria-live="polite"></div>
+      <section id="setup" class="setup" hidden></section>
+
+      <form id="composer" class="composer" hidden>
+        <div id="reply-bar" class="reply-bar" hidden></div>
+        <div id="image-bar" class="image-bar" hidden></div>
+        <div class="composer-row">
+          <button type="button" id="attach" class="ghost icon" title="Attach image" aria-label="Attach image">＋</button>
+          <input type="file" id="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden>
+          <textarea id="text" rows="1" placeholder="Message" aria-label="Message"></textarea>
+          <button type="submit" id="send" class="primary">Send</button>
+        </div>
+        <p class="hint muted">Enter to send · Shift+Enter for a new line · paste or drop images</p>
+      </form>
+      <div id="drop" class="drop" hidden>Drop image to attach</div>
+    </section>
+  </div>
+
+  <dialog id="discover-dialog" class="dialog">
+    <header class="dialog-head">
+      <strong>Your repositories</strong>
+      <button class="ghost icon" data-close aria-label="Close">✕</button>
+    </header>
+    <ul id="discover-list" class="list discover-list"></ul>
+  </dialog>
+
+  <div id="toast" class="toast" role="alert" hidden></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
