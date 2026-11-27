@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 env:
-  CF_SUBDOMAIN: magnetum # account-wide workers.dev subdomain, registered on first run if the account has none
+  CF_SUBDOMAIN: magnetum # account-wide workers.dev subdomain: set (or renamed) to this on deploy; renaming moves every Worker on the account
 
 concurrency:
   group: auth-worker
@@ -47,11 +47,12 @@ jobs:
           id=$(jq -r '.result[0].id' <<<"$accounts")
           echo "::add-mask::$id"
           current=$(cf "$base/accounts/$id/workers/subdomain" | jq -r '.result.subdomain // empty')
-          if [ -z "$current" ]; then
+          current_old=$current
+          if [ "$current" != "$CF_SUBDOMAIN" ]; then
             res=$(cf -X PUT "$base/accounts/$id/workers/subdomain" -d "{\"subdomain\":\"$CF_SUBDOMAIN\"}")
             jq -e '.success' <<<"$res" >/dev/null || { echo "::error::could not register $CF_SUBDOMAIN.workers.dev"; jq -c '.errors' <<<"$res"; exit 1; }
             current=$CF_SUBDOMAIN
-            echo "Registered $current.workers.dev"
+            echo "Set workers.dev subdomain to $current (was: ${current_old:-none})"
           fi
           echo "workers.dev subdomain: $current"
           echo "account_id=$id" >> "$GITHUB_OUTPUT"
