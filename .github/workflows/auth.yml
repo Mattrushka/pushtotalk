@@ -1,5 +1,6 @@
 # Deploys the token-exchange Worker (auth/) to Cloudflare when it or the app config changes.
 # Secrets: CLOUDFLARE_API_TOKEN (Workers Scripts: Edit), GH_APP_CLIENT_SECRET (from scripts/register-app.mjs).
+# The Worker is served at https://pushtotalk-auth.<CF_SUBDOMAIN>.workers.dev; forks change CF_SUBDOMAIN.
 name: Deploy auth Worker
 
 on:
@@ -13,6 +14,9 @@ on:
 
 permissions:
   contents: read
+
+env:
+  CF_SUBDOMAIN: magnetum # account-wide workers.dev subdomain, registered on first run if the account has none
 
 concurrency:
   group: auth-worker
@@ -30,10 +34,32 @@ jobs:
       - name: Check app is registered
         run: |
           grep -q "clientId: '[^']" core/app-config.js || { echo "::error::core/app-config.js has no clientId yet (run scripts/register-app.mjs)"; exit 1; }
+      - id: cf
+        name: Ensure workers.dev subdomain
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          cf() { curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" "$@"; }
+          base=https://api.cloudflare.com/client/v4
+          accounts=$(cf "$base/accounts")
+          [ "$(jq '.result | length' <<<"$accounts")" = 1 ] || { echo "::error::token must see exactly one Cloudflare account"; jq -c '.errors' <<<"$accounts"; exit 1; }
+          id=$(jq -r '.result[0].id' <<<"$accounts")
+          echo "::add-mask::$id"
+          current=$(cf "$base/accounts/$id/workers/subdomain" | jq -r '.result.subdomain // empty')
+          if [ -z "$current" ]; then
+            res=$(cf -X PUT "$base/accounts/$id/workers/subdomain" -d "{\"subdomain\":\"$CF_SUBDOMAIN\"}")
+            jq -e '.success' <<<"$res" >/dev/null || { echo "::error::could not register $CF_SUBDOMAIN.workers.dev"; jq -c '.errors' <<<"$res"; exit 1; }
+            current=$CF_SUBDOMAIN
+            echo "Registered $current.workers.dev"
+          fi
+          echo "workers.dev subdomain: $current"
+          echo "account_id=$id" >> "$GITHUB_OUTPUT"
       - id: wrangler
         uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ steps.cf.outputs.account_id }}
           workingDirectory: auth
           secrets: |
             CLIENT_SECRET
