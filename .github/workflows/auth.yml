@@ -1,6 +1,6 @@
 # Deploys the token-exchange Worker (auth/) to Cloudflare when it or the app config changes.
 # Secrets: CLOUDFLARE_API_TOKEN (Workers Scripts: Edit), GH_APP_CLIENT_SECRET (from scripts/register-app.mjs).
-# The Worker is served at https://pushtotalk-auth.<CF_SUBDOMAIN>.workers.dev; forks change CF_SUBDOMAIN.
+# The Worker is served at https://pushtotalk-auth.<account subdomain>.workers.dev (see the run summary).
 name: Deploy auth Worker
 
 on:
@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 env:
-  CF_SUBDOMAIN: magnetum # account-wide workers.dev subdomain: set (or renamed) to this on deploy; renaming moves every Worker on the account
+  CF_SUBDOMAIN: magnetum # workers.dev subdomain registered on first deploy if the account has none (an existing one is kept)
 
 concurrency:
   group: auth-worker
@@ -47,12 +47,11 @@ jobs:
           id=$(jq -r '.result[0].id' <<<"$accounts")
           echo "::add-mask::$id"
           current=$(cf "$base/accounts/$id/workers/subdomain" | jq -r '.result.subdomain // empty')
-          current_old=$current
-          if [ "$current" != "$CF_SUBDOMAIN" ]; then
+          if [ -z "$current" ]; then
             res=$(cf -X PUT "$base/accounts/$id/workers/subdomain" -d "{\"subdomain\":\"$CF_SUBDOMAIN\"}")
             jq -e '.success' <<<"$res" >/dev/null || { echo "::error::could not register $CF_SUBDOMAIN.workers.dev"; jq -c '.errors' <<<"$res"; exit 1; }
             current=$CF_SUBDOMAIN
-            echo "Set workers.dev subdomain to $current (was: ${current_old:-none})"
+            echo "Registered $current.workers.dev"
           fi
           echo "workers.dev subdomain: $current"
           echo "account_id=$id" >> "$GITHUB_OUTPUT"

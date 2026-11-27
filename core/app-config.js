@@ -4,7 +4,7 @@
 export const GITHUB_APP = {
   clientId: 'Iv23liwEbFpJcUQ0O3rw',
   slug: 'commitradio',
-  authUrl: '',
+  authUrl: 'https://pushtotalk-auth.matt-b7d.workers.dev',
   callbackUrls: [
     'https://mattrushka.github.io/pushtotalk/web/',
     'http://127.0.0.1:5173/web/',

@@ -5,7 +5,7 @@
   <!-- CSP: the GitHub token lives in localStorage, so no script may run except our own files, and
        data may only go to api.github.com. GitHub Pages can't set headers, hence <meta> (must stay
        before any other resource). scripts/serve.mjs widens connect-src for the local fake API. -->
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: https://avatars.githubusercontent.com; connect-src https://api.github.com; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: https://avatars.githubusercontent.com; connect-src https://api.github.com https://pushtotalk-auth.matt-b7d.workers.dev; base-uri 'none'; form-action 'none'; object-src 'none'">
   <meta name="referrer" content="no-referrer">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>pushtotalk</title>
