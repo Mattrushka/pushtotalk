@@ -1,7 +1,7 @@
 // pushtotalk web client — static, no build step. Talks directly to the GitHub REST API.
 import {
   GitHubApi, getViewer, parseSpace, spaceName, checkSpace, initSpace, createSpace, inviteMember, discoverSpaces,
-  listChannels, validateChannel, sendMessage, ChannelWatcher, getImage, IMAGE_TYPES, MAX_IMAGE_BYTES,
+  listChannels, validateChannel, sendMessage, ChannelWatcher, getImage, IMAGE_TYPES, MAX_IMAGE_BYTES, messageMeta,
 } from '../core/ptt.js';
 import { GITHUB_APP, appConfigured, installUrl } from '../core/app-config.js';
 import {
@@ -69,7 +69,10 @@ function renderText(text) {
 }
 
 /** One-line plain-text snippet (for reply quotes). */
-const snippet = (m) => (m.text || '📷 Image').replace(/[*`]/g, '').replace(/\s+/g, ' ').trim();
+const snippet = (m) => (messageMeta(m).text || '📷 Image').replace(/[*`]/g, '').replace(/\s+/g, ' ').trim();
+/** Identity label when an agent posted with someone's login ("agent:gary"), else null. */
+const agentOf = (m) => { const f = messageMeta(m).from; return f && f.toLowerCase() !== m.author.toLowerCase() ? f : null; };
+const senderLabel = (m) => (agentOf(m) ? `${m.author} · ${agentOf(m)}` : m.author);
 
 function fmtTime(iso) {
   const d = new Date(iso);
@@ -626,7 +629,7 @@ function renderMessages() {
   const byId = new Map(state.messages.map((m) => [m.sha, m]));
   let prev = null;
   const nodes = state.messages.map((m) => {
-    const grouped = prev && prev.author === m.author && !m.replyTo
+    const grouped = prev && prev.author === m.author && agentOf(prev) === agentOf(m) && !m.replyTo
       && new Date(m.date) - new Date(prev.date) < 5 * 60 * 1000;
     prev = m;
     return messageNode(m, byId, !grouped);
@@ -643,9 +646,11 @@ function messageNode(m, byId, first) {
       class: 'quote',
       title: 'Jump to message',
       onclick: () => jumpTo(m.replyTo),
-    }, parent ? `↪ ${parent.author}: ${snippet(parent)}` : `↪ ${m.replyTo.slice(0, 7)}`));
+    }, parent ? `↪ ${senderLabel(parent)}: ${snippet(parent)}` : `↪ ${m.replyTo.slice(0, 7)}`));
   }
-  if (m.text) body.append(h('p', { html: renderText(m.text) }));
+  const meta = messageMeta(m);
+  const agent = agentOf(m);
+  if (meta.text) body.append(h('p', { html: renderText(meta.text) }));
   if (m.image) {
     const slot = h('div', { class: 'attachment' }, h('div', { class: 'loading' }));
     const failed = () => slot.replaceChildren(h('span', { class: 'muted' }, '⚠︎ image could not be loaded'));
@@ -662,6 +667,8 @@ function messageNode(m, byId, first) {
     avatar(m.author, m.avatarUrl),
     first ? h('div', { class: 'msg-head' },
       h('span', { class: 'author' }, m.author),
+      agent ? h('span', { class: 'badge agent', title: `Posted by ${agent} with ${m.author}'s GitHub account` }, agent) : null,
+      meta.to.length ? h('span', { class: 'to', title: 'Addressed to' }, `→ ${meta.to.join(', ')}`) : null,
       h('time', { datetime: m.date, title: new Date(m.date).toLocaleString() }, fmtTime(m.date)),
       h('span', { class: 'sha', title: m.sha }, m.sha.slice(0, 7)),
       m.spoofed ? h('span', { class: 'badge', title: `Written by ${m.author} onto ${m.branchUser}'s branch` }, `⚠︎ on ${m.branchUser}'s branch`) : null) : null,
@@ -695,7 +702,7 @@ function renderReplyBar() {
   bar.hidden = !m;
   if (!m) return bar.replaceChildren();
   bar.replaceChildren(
-    h('span', {}, `Replying to ${m.author}: ${snippet(m)}`),
+    h('span', {}, `Replying to ${senderLabel(m)}: ${snippet(m)}`),
     h('button', { type: 'button', class: 'ghost icon', 'aria-label': 'Cancel reply', onclick: () => { state.replyTo = null; renderReplyBar(); } }, '✕'));
 }
 

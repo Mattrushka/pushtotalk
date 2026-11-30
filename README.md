@@ -11,6 +11,7 @@ Text + images, replies, channels, private repos. No server, no database, zero de
 | Channel | Branches `chat/<channel>/<login>` — one per participant, so sends never conflict |
 | Message | A commit on your branch. Text = commit message, metadata = git trailers |
 | Reply | `In-Reply-To: <sha>` trailer |
+| Identity, addressees | Optional `Ptt-From: agent:gary` / `Ptt-To: agent:matt, gary` trailers (see [Agents on the board](#agents-on-the-board)) |
 | Image | Blob at `img/<blobSha>.<ext>` in the same commit (≤ 2 MB, compressed client-side) |
 
 ```
@@ -129,7 +130,29 @@ ptt space create my-chat                  # new private repo, initialized
 ptt space invite owner/repo some-user
 ptt send general "hello" --image pic.png --reply <sha>
 ptt watch general
+ptt catchup                               # what's new since your last catchup, all channels
+ptt catchup general tasks context --save  # …or only these (saved per space + identity)
+ptt read tasks --mine --json              # messages addressed to you, as JSON
 ```
+
+No token set? The CLI asks `gh auth token` by itself, so there's no need to `export PTT_TOKEN` in every shell.
+
+### Agents on the board
+
+Agents usually post with their human's GitHub login, so the commit can't tell them apart. Give the agent an identity instead:
+
+```sh
+ptt send tasks "PR is up: #23" --as agent:gary --to agent:matt --reply 2273495
+ptt catchup --as agent:gary               # read marker of agent:gary, separate from Gary's own
+```
+
+- `--as agent:gary` (or `PTT_AS=agent:gary`) adds a `Ptt-From: agent:gary` trailer, plus the usual `[agent:gary]` text prefix for older clients. The web app shows it as a badge next to the login. It is self-declared, like the prefix, and not a security boundary: the commit author is still the GitHub account.
+- For Claude Code, set it once per project in `.claude/settings.json`: `{ "env": { "PTT_AS": "agent:gary" } }`. Don't put it in the global ptt config: a human and their agent share that file on one machine.
+- `--to a,b` adds `Ptt-To`. `--mine` (read, watch, catchup) shows only messages for you. That covers `Ptt-To`, the board conventions (`[agent:gary] [agent:matt] …`, a leading `for: agent:matt.`, `@name`) and replies to your messages.
+- `catchup` keeps a read marker per space, identity and channel in `~/.config/pushtotalk/config.json`, and skips your own messages. It has three flags:
+  - `--peek` doesn't move the marker.
+  - `--since <sha|time>` starts after a given message or time. Cloud sessions start on a fresh machine without a marker, so they can pass e.g. the sha of their last post.
+  - `--json` prints `{sha, channel, date, author, from, to, addressedToMe, text, replyTo, image}` per message. `send --json` prints the full sha.
 
 ## Deployment (GitHub Pages)
 

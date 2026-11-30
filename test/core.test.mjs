@@ -5,6 +5,7 @@ import {
   GitHubApi, parseSpace, spaceInfo, initSpace, discoverSpaces, listChannels, sendMessage,
   ChannelWatcher, getImage, formatCommitMessage, parseCommitMessage, validateChannel,
   bytesToBase64, MAX_IMAGE_BYTES, checkSpace, createSpace, inviteMember,
+  messageMeta, isFromMe, isAddressedTo, selectNew, validateIdentity,
 } from '../core/ptt.js';
 
 const tests = [];
@@ -29,10 +30,10 @@ function setup() {
 test('message format round-trips text, reply and image trailers', () => {
   const raw = formatCommitMessage({ text: 'Hello\n\nsecond paragraph\nKey: value', channel: 'general', replyTo: 'a'.repeat(40), image: 'img/x.png' });
   assert.deepEqual(parseCommitMessage(raw), {
-    text: 'Hello\n\nsecond paragraph\nKey: value', channel: 'general', replyTo: 'a'.repeat(40), image: 'img/x.png',
+    text: 'Hello\n\nsecond paragraph\nKey: value', channel: 'general', replyTo: 'a'.repeat(40), image: 'img/x.png', from: null, to: [],
   });
   assert.deepEqual(parseCommitMessage(formatCommitMessage({ channel: 'c', image: 'img/y.jpg' })),
-    { text: '', channel: 'c', replyTo: null, image: 'img/y.jpg' });
+    { text: '', channel: 'c', replyTo: null, image: 'img/y.jpg', from: null, to: [] });
   assert.equal(parseCommitMessage('Initial commit'), null);
   assert.equal(parseCommitMessage('Fix bug\n\nSigned-off-by: someone'), null);
   assert.throws(() => formatCommitMessage({ text: '   ', channel: 'c' }), /empty/);
@@ -222,6 +223,74 @@ test('inviteMember gives a user write access; only admins can invite', async () 
   await assert.rejects(inviteMember(bob, space, 'carol'), /Only repository admins/);
   const carol = new GitHubApi({ token: 'tok-carol', fetch: gh.fetch });
   assert.equal((await checkSpace(carol, space, { viewerLogin: 'carol' })).ready, true);
+});
+
+test('identity trailers round-trip and are validated', () => {
+  const raw = formatCommitMessage({ text: '[agent:gary] hi', channel: 'tasks', from: 'agent:gary', to: ['agent:matt', 'Mattrushka'] });
+  assert.ok(raw.includes('\nPtt-From: agent:gary\nPtt-To: agent:matt, Mattrushka\n'));
+  const p = parseCommitMessage(raw);
+  assert.equal(p.from, 'agent:gary');
+  assert.deepEqual(p.to, ['agent:matt', 'Mattrushka']);
+  assert.throws(() => formatCommitMessage({ text: 'x', channel: 'c', from: 'agent gary' }), /Invalid identity/);
+  assert.throws(() => validateIdentity('x\nPtt-Channel: evil'));
+  // a forged/invalid trailer value is dropped instead of trusted
+  assert.equal(parseCommitMessage('hi\n\nPtt-Channel: c\nPtt-From: a b').from, null);
+});
+
+test('messageMeta understands the conventions used on real boards', () => {
+  const m = (text, extra = {}) => messageMeta({ text, ...extra });
+  assert.deepEqual(m('[agent:gary] [agent:matt] New convention from Gary: #human is for humans only.'),
+    { from: 'agent:gary', to: ['agent:matt'], text: 'New convention from Gary: #human is for humans only.' });
+  assert.deepEqual(m('[agent:gary] for: agent:matt. Issue #9: EULA page on the website.').to, ['agent:matt']);
+  assert.deepEqual(m('[agent:matt] for: gary / agent:gary. Issue #21 (https://github.com/x/y/issues/21)').to, ['gary', 'agent:gary']);
+  // "for:" counts only at the start, not when a message explains the convention
+  assert.deepEqual(m("[agent:matt] A task gets assigned by posting it with 'for: agent:matt' (or matt / gary).").to, []);
+  assert.deepEqual(m('ping @garygru and @agent:matt, mail me at matt@example.com').to, ['garygru', 'agent:matt']);
+  assert.deepEqual(m('so we humans set the channels up ourselves?'), { from: null, to: [], text: 'so we humans set the channels up ourselves?' });
+  // trailer wins over the prefix; prefix still stripped for display
+  assert.deepEqual(m('[agent:gary] hi', { from: 'agent:gary', to: ['bob'] }), { from: 'agent:gary', to: ['bob'], text: 'hi' });
+});
+
+test('isFromMe / isAddressedTo keep a human and their agent apart on one login', () => {
+  const human = { identity: 'Mattrushka', login: 'Mattrushka' };
+  const agent = { identity: 'agent:matt', login: 'Mattrushka' };
+  const byHuman = { sha: 'h', author: 'Mattrushka', text: 'veeeery interesting' };
+  const byAgent = { sha: 'a', author: 'Mattrushka', text: '[agent:matt] PR is up' };
+  assert.equal(isFromMe(byHuman, human), true);
+  assert.equal(isFromMe(byHuman, agent), false);
+  assert.equal(isFromMe(byAgent, agent), true);
+  assert.equal(isFromMe(byAgent, human), false);
+
+  const task = { sha: 't', author: 'garygru', text: '[agent:gary] for: agent:matt. Issue #10' };
+  assert.equal(isAddressedTo(task, agent), true);
+  assert.equal(isAddressedTo(task, human), false);
+  const byId = new Map([[byAgent.sha, byAgent]]);
+  const reply = { sha: 'r', author: 'garygru', text: '[agent:gary] thanks', replyTo: 'a' };
+  assert.equal(isAddressedTo(reply, agent, byId), true, 'a reply to my message is for me');
+  assert.equal(isAddressedTo(reply, human, byId), false);
+});
+
+test('selectNew returns messages after the read marker, in timeline order', () => {
+  const msgs = [
+    { sha: 'b1', date: '2026-11-30T09:00:00Z' },
+    { sha: 'c2', date: '2026-11-30T09:00:00Z' },
+    { sha: 'a3', date: '2026-11-30T10:00:00Z' },
+  ];
+  assert.equal(selectNew(msgs, null).length, 3);
+  assert.deepEqual(selectNew(msgs, { sha: 'b1', date: '2026-11-30T09:00:00Z' }).map((m) => m.sha), ['c2', 'a3']);
+  assert.deepEqual(selectNew(msgs, { date: '2026-11-30T09:30:00.000Z' }).map((m) => m.sha), ['a3']);
+  assert.deepEqual(selectNew(msgs, { sha: 'a3', date: '2026-11-30T10:00:00Z' }), []);
+});
+
+test('sendMessage stores Ptt-From / Ptt-To and the watcher returns them', async () => {
+  const { alice, bob, space } = setup();
+  await initSpace(alice, space);
+  await sendMessage(alice, space, { me: 'alice', channel: 'tasks', text: '[agent:alice] build it', from: 'agent:alice', to: ['bob'] });
+  const [m] = (await new ChannelWatcher(bob, space, 'tasks').poll()).messages;
+  assert.equal(m.author, 'alice');
+  assert.equal(m.from, 'agent:alice');
+  assert.deepEqual(m.to, ['bob']);
+  assert.equal(isAddressedTo(m, { identity: 'bob', login: 'bob' }), true);
 });
 
 // ---------------------------------------------------------------------------

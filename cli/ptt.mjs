@@ -8,16 +8,17 @@ import { fetchImpl } from './node-fetch.mjs';
 import {
   GitHubApi, getViewer, parseSpace, spaceName, checkSpace, initSpace, createSpace, inviteMember, discoverSpaces,
   listChannels, sendMessage, ChannelWatcher, IMAGE_TYPES, MAX_IMAGE_BYTES,
+  validateIdentity, messageMeta, isFromMe, isAddressedTo, selectNew,
 } from '../core/ptt.js';
 import { GITHUB_APP } from '../core/app-config.js';
 import { createTokenAuth, startDeviceFlow, pollDeviceFlow, refreshDeviceToken } from '../core/auth.js';
 
-const CONFIG_DIR = path.join(os.homedir(), '.config', 'pushtotalk');
+const CONFIG_DIR = process.env.PTT_CONFIG_DIR || path.join(os.homedir(), '.config', 'pushtotalk');
 const CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
 const API_URL = process.env.PTT_API_URL || 'https://api.github.com'; // override only for local testing
 const tty = process.stdout.isTTY;
 const c = (code) => (s) => (tty ? `\x1b[${code}m${s}\x1b[0m` : String(s));
-const dim = c(2); const bold = c(1); const cyan = c(36); const yellow = c(33); const red = c(31); const green = c(32);
+const dim = c(2); const bold = c(1); const cyan = c(36); const yellow = c(33); const red = c(31); const green = c(32); const magenta = c(35);
 
 const HELP = `${bold('ptt')} — a messenger on top of a GitHub repository
 
@@ -42,11 +43,23 @@ ${bold('Spaces')} (repositories, private ones included)
 
 ${bold('Chat')}
   ptt channels
-  ptt send <channel> <text...> [--image file] [--reply <sha>]
-  ptt read <channel> [-n 30]
-  ptt watch <channel> [--interval 3]
+  ptt send <channel> <text...> [--image file] [--reply <sha>] [--to a,b] [--json]
+  ptt read <channel> [-n 30] [--mine] [--json]
+  ptt watch <channel> [--interval 3] [--mine]
+  ptt catchup [channel...] [--since <sha|time>] [--mine] [--peek] [--save] [--json] [-n 20]
+                                      What's new since your last catchup, across channels (default: all,
+                                      or the list saved with --save). Your own messages are skipped.
+                                      --since overrides the marker (e.g. your last post, for cloud runs);
+                                      --peek doesn't move it.
+
+${bold('Agents')}
+  --as agent:gary  (or PTT_AS=agent:gary)  Post and read as an identity besides your GitHub login. Messages get a
+                   Ptt-From field and the usual "[agent:gary]" prefix; catchup markers and --mine use the identity.
+  --to a,b         Address people/agents (Ptt-To). --mine shows only messages for you: --to, "[agent:x]" after
+                   the sender prefix, "for: x" at the start, @mentions, and replies to your messages.
 
   Global: --space owner/repo  (overrides the default space)
+  Token: \`ptt login\`, PTT_TOKEN/GITHUB_TOKEN, or — with nothing set — \`gh auth token\` automatically.
 `;
 
 // ---------------------------------------------------------------------------
@@ -59,7 +72,7 @@ function parseArgs(argv) {
     else if (a.startsWith('--')) {
       const key = a.slice(2);
       const next = argv[i + 1];
-      if (['init', 'help', 'public'].includes(key)) args[key] = true;
+      if (['init', 'help', 'public', 'json', 'mine', 'peek', 'save'].includes(key)) args[key] = true;
       else { args[key] = next; i++; }
     } else args._.push(a);
   }
@@ -143,17 +156,122 @@ function fmtTime(iso) {
   return d.toDateString() === new Date().toDateString() ? time : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${time}`;
 }
 
-function printMessage(m, byId) {
-  const head = `${dim(m.sha.slice(0, 7))} ${dim(fmtTime(m.date))} ${cyan(bold(m.author))}${m.spoofed ? red(` (on ${m.branchUser}'s branch!)`) : ''}`;
+/** Who's speaking, as shown: "garygru · agent:gary", or just the login. */
+function sender(m, meta = messageMeta(m)) {
+  return meta.from && meta.from.toLowerCase() !== m.author.toLowerCase() ? `${m.author} · ${meta.from}` : m.author;
+}
+
+function printMessage(m, byId, me = null) {
+  const meta = messageMeta(m);
+  const forMe = me && isAddressedTo(m, me, byId);
+  const who = meta.from && meta.from.toLowerCase() !== m.author.toLowerCase()
+    ? `${cyan(bold(m.author))} ${magenta(meta.from)}` : cyan(bold(m.author));
+  const head = `${forMe ? yellow('● ') : ''}${dim(m.sha.slice(0, 7))} ${dim(fmtTime(m.date))} ${who}`
+    + `${meta.to.length ? dim(` → ${meta.to.join(', ')}`) : ''}${m.spoofed ? red(` (on ${m.branchUser}'s branch!)`) : ''}`;
   const lines = [];
   if (m.replyTo) {
     const parent = byId.get(m.replyTo);
-    const snippet = parent ? `${parent.author}: ${parent.text.split('\n')[0].slice(0, 60)}` : m.replyTo.slice(0, 7);
+    const snippet = parent ? `${sender(parent)}: ${messageMeta(parent).text.split('\n')[0].slice(0, 60)}` : m.replyTo.slice(0, 7);
     lines.push(dim(`  ↪ ${snippet}`));
   }
-  if (m.text) lines.push(...m.text.split('\n').map((l) => `  ${l}`));
+  if (meta.text) lines.push(...meta.text.split('\n').map((l) => `  ${l}`));
   if (m.image) lines.push(yellow(`  [image ${m.image}]`));
   console.log(`${head}\n${lines.join('\n')}`);
+}
+
+function toJson(m, me, byId) {
+  const meta = messageMeta(m);
+  return {
+    sha: m.sha, channel: m.channel, date: m.date, author: m.author, from: meta.from, to: meta.to,
+    addressedToMe: isAddressedTo(m, me, byId), text: meta.text, replyTo: m.replyTo, image: m.image,
+  };
+}
+
+/** The identity this CLI acts as: --as / PTT_AS, otherwise the GitHub login. */
+async function identity(cfg, gh, args) {
+  const as = args.as || process.env.PTT_AS || null;
+  const login = await me(cfg, gh);
+  return { identity: as ? validateIdentity(as) : login, login, as };
+}
+
+/** Read markers: cfg.read[space][identity][channel] = { sha, date }. Re-read before writing (parallel CLIs). */
+function saveMarkers(space, who, markers) {
+  const cur = loadConfig();
+  cur.read = cur.read || {};
+  cur.read[space] = cur.read[space] || {};
+  cur.read[space][who] = { ...(cur.read[space][who] || {}), ...markers };
+  saveConfig(cur);
+}
+
+async function catchup(cfg, args, channelArgs) {
+  const gh = api(cfg);
+  const space = currentSpace(cfg, args);
+  const name = spaceName(space);
+  const me = await identity(cfg, gh, args);
+  const saved = (((cfg.catchup || {})[name]) || {})[me.identity];
+  if (args.save) {
+    if (!channelArgs.length) throw new Error('--save needs the channel list, e.g. `ptt catchup general tasks context --save`.');
+    const cur = loadConfig();
+    cur.catchup = cur.catchup || {};
+    cur.catchup[name] = { ...(cur.catchup[name] || {}), [me.identity]: channelArgs };
+    saveConfig(cur);
+  }
+  const all = (await listChannels(gh, space)).map((ch) => ch.name);
+  const channels = channelArgs.length ? channelArgs : saved || all;
+
+  const loaded = new Map(); // channel -> messages
+  const load = async (ch) => {
+    if (!loaded.has(ch)) loaded.set(ch, (await new ChannelWatcher(gh, space, ch).poll()).messages);
+    return loaded.get(ch);
+  };
+  for (const ch of channels) await load(ch);
+
+  let since = null;
+  if (args.since) {
+    if (/^[0-9a-f]{4,40}$/i.test(args.since)) {
+      let hit = null;
+      for (const ch of [...channels, ...all.filter((c) => !channels.includes(c))]) {
+        hit = (await load(ch)).find((m) => m.sha.startsWith(args.since.toLowerCase()));
+        if (hit) break;
+      }
+      if (!hit) throw new Error(`No message ${args.since} in ${name}.`);
+      since = { sha: hit.sha, date: hit.date };
+    } else if (!Number.isNaN(Date.parse(args.since))) {
+      since = { sha: '', date: new Date(args.since).toISOString() };
+    } else throw new Error(`--since takes a message sha or a time (e.g. 2026-11-30T09:00Z), not "${args.since}".`);
+  }
+
+  const markers = (((cfg.read || {})[name]) || {})[me.identity] || {};
+  const n = Number(args.n || 20);
+  const out = [];
+  const nextMarkers = {};
+  for (const ch of channels) {
+    const messages = loaded.get(ch);
+    const byId = new Map(messages.map((m) => [m.sha, m]));
+    const marker = since || markers[ch] || null;
+    let fresh = selectNew(messages, marker).filter((m) => !isFromMe(m, me));
+    if (!marker) fresh = fresh.slice(-n); // first catchup: recent history only
+    if (args.mine) fresh = fresh.filter((m) => isAddressedTo(m, me, byId));
+    out.push({ ch, fresh, byId });
+    const last = messages[messages.length - 1];
+    if (last) nextMarkers[ch] = { sha: last.sha, date: last.date };
+  }
+
+  if (args.json) {
+    console.log(JSON.stringify(out.flatMap(({ fresh, byId }) => fresh.map((m) => toJson(m, me, byId))), null, 2));
+  } else {
+    for (const { ch, fresh, byId } of out) {
+      if (!fresh.length) continue;
+      console.log(bold(`\n#${ch}`) + dim(` · ${fresh.length} new`));
+      for (const m of fresh) printMessage(m, byId, me);
+    }
+    const counts = out.filter((o) => o.fresh.length).map((o) => `${o.fresh.length} in #${o.ch}`);
+    const forMe = out.reduce((k, o) => k + o.fresh.filter((m) => isAddressedTo(m, me, o.byId)).length, 0);
+    console.log(counts.length
+      ? dim(`\n${counts.join(', ')}${forMe ? ` · ${forMe} for ${me.identity}` : ''}${args.peek ? ' (marker not moved: --peek)' : ''}`)
+      : dim(`Nothing new for ${me.identity} in ${channels.map((c) => `#${c}`).join(', ')}.`));
+  }
+  if (!args.peek) saveMarkers(name, me.identity, nextMarkers);
 }
 
 function printChecks(result) {
@@ -290,18 +408,28 @@ async function main() {
         replyTo = target.sha;
       }
       const image = args.image ? readImage(args.image) : null;
-      const res = await sendMessage(gh, space, { me: await me(cfg, gh), channel: sub, text, replyTo, image });
-      return console.log(dim(`sent ${res.sha.slice(0, 7)} → #${sub}`));
+      const who = await identity(cfg, gh, args);
+      const to = args.to ? String(args.to).split(',').map((t) => t.trim()).filter(Boolean) : [];
+      // keep the "[agent:x]" prefix too, so older clients and the existing convention still see who wrote it
+      const prefix = who.as && /^agent:/i.test(who.as) ? `[${who.as}]` : null;
+      const body = prefix && text && !text.toLowerCase().startsWith(prefix.toLowerCase()) ? `${prefix} ${text}` : text;
+      const res = await sendMessage(gh, space, { me: who.login, channel: sub, text: body, replyTo, image, from: who.as, to });
+      if (args.json) return console.log(JSON.stringify({ sha: res.sha, channel: sub, from: who.as, to, replyTo: res.replyTo }));
+      return console.log(dim(`sent ${res.sha.slice(0, 7)} → #${sub} (${res.sha})`));
     }
     case 'read':
     case 'watch': {
       const gh = api(cfg);
       const space = currentSpace(cfg, args);
+      if (!sub) throw new Error(`Usage: ptt ${cmd} <channel>`);
+      const who = await identity(cfg, gh, args);
       const w = new ChannelWatcher(gh, space, sub);
       const { messages } = await w.poll();
       const byId = new Map(messages.map((m) => [m.sha, m]));
       const n = Number(args.n || 30);
-      for (const m of messages.slice(-n)) printMessage(m, byId);
+      const shown = (args.mine ? messages.filter((m) => isAddressedTo(m, who, byId)) : messages).slice(-n);
+      if (cmd === 'read' && args.json) return console.log(JSON.stringify(shown.map((m) => toJson(m, who, byId)), null, 2));
+      for (const m of shown) printMessage(m, byId, who);
       if (cmd === 'read') return;
 
       const printed = new Set(messages.map((m) => m.sha));
@@ -314,13 +442,17 @@ async function main() {
           if (!res.changed) continue;
           const all = new Map(res.messages.map((m) => [m.sha, m]));
           for (const m of res.messages) {
-            if (!printed.has(m.sha)) { printed.add(m.sha); printMessage(m, all); }
+            if (printed.has(m.sha)) continue;
+            printed.add(m.sha);
+            if (!args.mine || isAddressedTo(m, who, all)) printMessage(m, all, who);
           }
         } catch (e) {
           console.error(red(`poll failed: ${e.message}`));
         }
       }
     }
+    case 'catchup':
+      return catchup(cfg, args, [sub, ...rest].filter(Boolean));
     default:
       throw new Error(`Unknown command "${cmd}". Run \`ptt help\`.`);
   }

@@ -4,6 +4,8 @@
 //   space    = a GitHub repository (usually private) the user has write access to
 //   channel  = a set of branches  chat/<channel>/<login>  (one branch per participant → no write conflicts)
 //   message  = one commit on the author's branch; text in the commit message, metadata in git trailers
+//   identity = who wrote it: the GitHub login, or a label like "agent:gary" (Ptt-From) when an agent posts with
+//              its human's login. Self-declared, like the "[agent:gary]" text prefix it formalizes.
 //   image    = a blob committed to img/<blobSha>.<ext> in the same commit
 //
 // Zero dependencies. Runs in browsers and in Node (pass a fetch implementation on Node < 18).
@@ -15,6 +17,7 @@ export const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
 export const IMAGE_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
 
 const CHANNEL_RE = /^[a-z0-9][a-z0-9_-]{0,49}$/;
+const IDENTITY_RE = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,39}$/;
 const IMAGE_ONLY_TEXT = '📷 Image';
 
 // ---------------------------------------------------------------------------
@@ -399,6 +402,14 @@ export function validateChannel(name) {
   return name;
 }
 
+/** Identity labels: a GitHub login or e.g. "agent:gary". */
+export function validateIdentity(name) {
+  if (!IDENTITY_RE.test(name || '')) {
+    throw new Error(`Invalid identity "${name}": use letters, digits, ":", ".", "_" or "-" (max 40), e.g. agent:gary.`);
+  }
+  return name;
+}
+
 export async function listChannels(api, space) {
   let refs;
   try {
@@ -423,16 +434,18 @@ export async function listChannels(api, space) {
 // Message format (commit message + trailers)
 // ---------------------------------------------------------------------------
 
-export function formatCommitMessage({ text = '', channel, replyTo, image }) {
+export function formatCommitMessage({ text = '', channel, replyTo, image, from, to }) {
   const body = String(text).replace(/\r\n/g, '\n').trim();
   if (!body && !image) throw new Error('Message is empty.');
   const trailers = [`Ptt-Channel: ${channel}`];
+  if (from) trailers.push(`Ptt-From: ${validateIdentity(from)}`);
+  if (to && to.length) trailers.push(`Ptt-To: ${to.map(validateIdentity).join(', ')}`);
   if (replyTo) trailers.push(`In-Reply-To: ${replyTo}`);
   if (image) trailers.push(`Ptt-Image: ${image}`);
   return `${body || IMAGE_ONLY_TEXT}\n\n${trailers.join('\n')}\n`;
 }
 
-/** Returns { text, channel, replyTo, image } or null if the commit is not a pushtotalk message. */
+/** Returns { text, channel, replyTo, image, from, to } or null if the commit is not a pushtotalk message. */
 export function parseCommitMessage(message) {
   const normalized = String(message || '').replace(/\r\n/g, '\n').replace(/\s+$/, '');
   const idx = normalized.lastIndexOf('\n\n');
@@ -447,12 +460,77 @@ export function parseCommitMessage(message) {
   const image = trailers['ptt-image'] || null;
   let text = normalized.slice(0, idx);
   if (image && text === IMAGE_ONLY_TEXT) text = '';
+  const from = trailers['ptt-from'] || null;
   return {
     text,
     channel: trailers['ptt-channel'],
     replyTo: trailers['in-reply-to'] || null,
     image,
+    from: from && IDENTITY_RE.test(from) ? from : null,
+    to: (trailers['ptt-to'] || '').split(',').map((t) => t.trim()).filter((t) => IDENTITY_RE.test(t)),
   };
+}
+
+// ---------------------------------------------------------------------------
+// Identities and addressing — Ptt-From / Ptt-To, plus the conventions used before they existed:
+//   "[agent:gary] [agent:matt] text"  → from agent:gary, to agent:matt
+//   "[agent:gary] for: matt / agent:matt. …" (task posts)  → to matt, agent:matt
+//   "@login" mentions
+// ---------------------------------------------------------------------------
+
+const PREFIX_RE = /^\s*((?:\[agent:[A-Za-z0-9._-]{1,34}\]\s*)+)/i;
+const FOR_RE = /^for:\s*([^.\n]+)/i;
+const MENTION_RE = /(^|[^\w@])@((?:agent:)?[A-Za-z0-9][A-Za-z0-9_-]{0,38})/g;
+const lower = (s) => String(s || '').toLowerCase();
+const uniq = (list) => list.filter((x, i) => list.findIndex((y) => lower(y) === lower(x)) === i);
+
+/**
+ * Who sent a message, whom it addresses, and its text without the "[agent:x]" prefix.
+ * Works for new (trailer) and old (prefix-only) messages alike.
+ */
+export function messageMeta(m) {
+  let text = m.text || '';
+  const tokens = [];
+  const pre = PREFIX_RE.exec(text);
+  if (pre) {
+    tokens.push(...[...pre[1].matchAll(/\[(agent:[^\]]+)\]/gi)].map((x) => x[1]));
+    text = text.slice(pre[0].length);
+  }
+  let from = m.from || null;
+  if (!from && tokens.length) from = tokens[0];
+  const prefixTo = tokens.filter((t) => lower(t) !== lower(from));
+  const forTo = (FOR_RE.exec(text) || [, ''])[1].split(/\s*(?:\/|,|\band\b)\s*/)
+    .map((t) => t.trim()).filter((t) => IDENTITY_RE.test(t));
+  const mentions = [...text.matchAll(MENTION_RE)].map((x) => x[2]);
+  return { from, to: uniq([...(m.to || []), ...prefixTo, ...forTo, ...mentions]), text: text || m.text || '' };
+}
+
+/** me = { identity, login }: identity is "agent:gary" for an agent, or the login for the human. */
+export function isFromMe(m, me) {
+  const from = messageMeta(m).from;
+  if (from) return lower(from) === lower(me.identity);
+  return lower(me.identity) === lower(me.login) && lower(m.author) === lower(me.login);
+}
+
+/** True if the message names me (Ptt-To, prefix, "for:", @mention) or replies to one of my messages. */
+export function isAddressedTo(m, me, byId = new Map()) {
+  const names = new Set([lower(me.identity)]);
+  if (lower(me.identity) === lower(me.login)) names.add(lower(me.login));
+  if (messageMeta(m).to.some((t) => names.has(lower(t)))) return true;
+  const parent = m.replyTo && byId.get(m.replyTo);
+  return !!parent && isFromMe(parent, me) && !isFromMe(m, me);
+}
+
+/** Timeline order: by date, then sha. */
+export function compareMessages(a, b) {
+  const d = Date.parse(a.date) - Date.parse(b.date);
+  return d || a.sha.localeCompare(b.sha);
+}
+
+/** Messages after a read marker { date, sha } (all of them when there is no marker). */
+export function selectNew(messages, marker) {
+  if (!marker) return messages.slice();
+  return messages.filter((m) => compareMessages(m, { date: marker.date, sha: marker.sha || '' }) > 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -476,7 +554,7 @@ async function defaultBranchHead(api, space) {
  * Sends a message as a commit on chat/<channel>/<me>.
  * image: { base64, mime } (already compressed; max MAX_IMAGE_BYTES)
  */
-export async function sendMessage(api, space, { me, channel, text = '', replyTo = null, image = null }) {
+export async function sendMessage(api, space, { me, channel, text = '', replyTo = null, image = null, from = null, to = [] }) {
   validateChannel(channel);
   if (!me) throw new Error('sendMessage needs { me } (the sender login).');
   const base = repoPath(space);
@@ -495,7 +573,7 @@ export async function sendMessage(api, space, { me, channel, text = '', replyTo 
     imageBlobSha = blob.sha;
     imagePath = `img/${blob.sha}.${ext}`;
   }
-  const message = formatCommitMessage({ text, channel, replyTo, image: imagePath });
+  const message = formatCommitMessage({ text, channel, replyTo, image: imagePath, from, to });
 
   // Retry if the branch moved under us (same user sending from two devices at once).
   for (let attempt = 0; ; attempt++) {
@@ -610,8 +688,7 @@ export class ChannelWatcher {
       }
     }
     if (changed) {
-      this.messages = [].concat(...this.branches.values())
-        .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.sha.localeCompare(b.sha)));
+      this.messages = [].concat(...this.branches.values()).sort(compareMessages);
     }
     return { changed, messages: this.messages };
   }
