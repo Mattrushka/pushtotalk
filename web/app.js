@@ -71,6 +71,12 @@ function renderText(text) {
 }
 
 /** One-line plain-text snippet (for reply quotes). */
+// Names @mentions may refer to: authors seen so far + the space's people (so "@mentions" in prose isn't a person).
+const knownNames = new Set();
+function learnNames(messages) {
+  for (const m of messages) knownNames.add(m.author.toLowerCase());
+  for (const [n, l] of Object.entries((state.config && state.config.people) || {})) { knownNames.add(n.toLowerCase()); knownNames.add(String(l).toLowerCase()); }
+}
 const snippet = (m) => (messageMeta(m).text || '📷 Image').replace(/[*`]/g, '').replace(/\s+/g, ' ').trim();
 /** Identity label when an agent posted with someone's login ("agent:gary"), else null. */
 const agentOf = (m) => { const f = messageMeta(m).from; return f && f.toLowerCase() !== m.author.toLowerCase() ? f : null; };
@@ -605,6 +611,7 @@ async function poll() {
     if (watcher !== state.watcher) return; // channel switched meanwhile
     if (changed || !state.messages.length) {
       state.messages = messages;
+      learnNames(messages);
       renderMessages();
       if (changed) refreshChannelsQuietly();
     }
@@ -672,7 +679,7 @@ function messageNode(m, byId, first) {
       onclick: () => jumpTo(m.replyTo),
     }, parent ? `↪ ${senderLabel(parent)}: ${snippet(parent)}` : `↪ ${m.replyTo.slice(0, 7)}`));
   }
-  const meta = messageMeta(m);
+  const meta = messageMeta(m, knownNames);
   const agent = agentOf(m);
   if (meta.text) body.append(h('p', { html: renderText(meta.text) }));
   if (m.image) {
@@ -745,6 +752,7 @@ async function pollOverview() {
     if (res.changed || !ov.threads.size) {
       ov.threads = issueThreads(res.messages, { defaultRepo: state.config.issues || null, people: state.config.people || {} });
       ov.messages = res.messages;
+      learnNames(res.messages);
       changed = true;
     }
     if (state.config.issues && Date.now() - ov.issuesAt > ISSUES_REFRESH_MS) {

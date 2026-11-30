@@ -247,6 +247,10 @@ test('messageMeta understands the conventions used on real boards', () => {
   assert.deepEqual(m("[agent:ann] A task gets assigned by posting it with 'for: agent:ann' (or ann / ben).").to, []);
   assert.deepEqual(m('ping @ben-gh and @agent:ann, mail me at ann@example.com').to, ['ben-gh', 'agent:ann']);
   assert.deepEqual(m('so we humans set the channels up ourselves?'), { from: null, to: [], text: 'so we humans set the channels up ourselves?' });
+  // @words in quotes or `code` aren't people; with known names only those count
+  assert.deepEqual(m('use `@ben-gh` or "@ann" to address someone').to, []);
+  assert.deepEqual(messageMeta({ text: 'replies and @mentions are recognized, ping @ben-gh' }, new Set(['ben-gh'])).to, ['ben-gh']);
+  assert.deepEqual(messageMeta({ text: 'ping @agent:ann' }, new Set()).to, ['agent:ann'], 'agent identities always count');
   // trailer wins over the prefix; prefix still stripped for display
   assert.deepEqual(m('[agent:ben] hi', { from: 'agent:ben', to: ['bob'] }), { from: 'agent:ben', to: ['bob'], text: 'hi' });
 });

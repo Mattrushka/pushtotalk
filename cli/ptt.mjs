@@ -178,13 +178,22 @@ function fmtTime(iso) {
   return d.toDateString() === new Date().toDateString() ? time : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${time}`;
 }
 
+// Names @mentions may refer to (message authors + the space's people), so "@mentions" in prose isn't a person.
+let KNOWN = null;
+function learnNames(messages, config = {}) {
+  KNOWN = KNOWN || new Set();
+  for (const m of messages) KNOWN.add(m.author.toLowerCase());
+  for (const [name, login] of Object.entries((config && config.people) || {})) { KNOWN.add(name.toLowerCase()); KNOWN.add(String(login).toLowerCase()); }
+}
+const metaOf = (m) => messageMeta(m, KNOWN);
+
 /** Who's speaking, as shown: "garygru · agent:gary", or just the login. */
-function sender(m, meta = messageMeta(m)) {
+function sender(m, meta = metaOf(m)) {
   return meta.from && meta.from.toLowerCase() !== m.author.toLowerCase() ? `${m.author} · ${meta.from}` : m.author;
 }
 
 function printMessage(m, byId, me = null) {
-  const meta = messageMeta(m);
+  const meta = metaOf(m);
   const forMe = me && isAddressedTo(m, me, byId);
   const who = meta.from && meta.from.toLowerCase() !== m.author.toLowerCase()
     ? `${cyan(bold(m.author))} ${magenta(meta.from)}` : cyan(bold(m.author));
@@ -193,7 +202,7 @@ function printMessage(m, byId, me = null) {
   const lines = [];
   if (m.replyTo) {
     const parent = byId.get(m.replyTo);
-    const snippet = parent ? `${sender(parent)}: ${messageMeta(parent).text.split('\n')[0].slice(0, 60)}` : m.replyTo.slice(0, 7);
+    const snippet = parent ? `${sender(parent)}: ${metaOf(parent).text.split('\n')[0].slice(0, 60)}` : m.replyTo.slice(0, 7);
     lines.push(dim(`  ↪ ${snippet}`));
   }
   if (meta.text) lines.push(...meta.text.split('\n').map((l) => `  ${l}`));
@@ -202,7 +211,7 @@ function printMessage(m, byId, me = null) {
 }
 
 function toJson(m, me, byId) {
-  const meta = messageMeta(m);
+  const meta = metaOf(m);
   return {
     sha: m.sha, channel: m.channel, date: m.date, author: m.author, from: meta.from, to: meta.to,
     addressedToMe: isAddressedTo(m, me, byId), text: meta.text, replyTo: m.replyTo, image: m.image,
@@ -253,6 +262,7 @@ async function catchup(cfg, args, channelArgs) {
     return loaded.get(ch);
   };
   for (const ch of channels) await load(ch);
+  learnNames([].concat(...loaded.values()), config);
 
   let since = null;
   if (args.since) {
@@ -353,6 +363,7 @@ async function issueContext(cfg, args, { github = true } = {}) {
   const issuesRepo = config.issues || null;
   const channel = config.tasksChannel || 'tasks';
   const { messages } = await new ChannelWatcher(gh, space, channel).poll();
+  learnNames(messages, config);
   const threads = issueThreads(messages, { defaultRepo: issuesRepo, people });
   let issues = null;
   let issuesError = null;
@@ -678,6 +689,7 @@ async function main() {
       }
       const w = new ChannelWatcher(gh, space, sub);
       const { messages } = await w.poll();
+      learnNames(messages, config);
       const byId = new Map(messages.map((m) => [m.sha, m]));
       const n = Number(args.n || 30);
       const shown = (args.mine ? messages.filter((m) => isAddressedTo(m, who, byId)) : messages).slice(-n);

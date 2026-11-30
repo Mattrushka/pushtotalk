@@ -544,9 +544,10 @@ const uniq = (list) => list.filter((x, i) => list.findIndex((y) => lower(y) === 
 
 /**
  * Who sent a message, whom it addresses, and its text without the "[agent:x]" prefix.
- * Works for new (trailer) and old (prefix-only) messages alike.
+ * Works for new (trailer) and old (prefix-only) messages alike. known: optional Set of lowercase names
+ * (logins, people's short names) that @mentions must match.
  */
-export function messageMeta(m) {
+export function messageMeta(m, known = null) {
   let text = m.text || '';
   const tokens = [];
   const pre = PREFIX_RE.exec(text);
@@ -559,7 +560,10 @@ export function messageMeta(m) {
   const prefixTo = tokens.filter((t) => lower(t) !== lower(from));
   const forTo = (FOR_RE.exec(text) || [, ''])[1].split(/\s*(?:\/|,|\band\b)\s*/)
     .map((t) => t.trim()).filter((t) => IDENTITY_RE.test(t));
-  const mentions = [...text.matchAll(MENTION_RE)].map((x) => x[2]);
+  // @words count unless quoted or in `code`; with a known-names set (logins, people, agents) only those count
+  const plain = text.replace(/```[\s\S]*?```|`[^`\n]*`|"[^"\n]*"|“[^”\n]*”|'[^'\n]*'/g, ' ');
+  const mentions = [...plain.matchAll(MENTION_RE)].map((x) => x[2])
+    .filter((x) => !known || /^agent:/i.test(x) || known.has(lower(x)));
   return { from, to: uniq([...(m.to || []), ...prefixTo, ...forTo, ...mentions]), text: text || m.text || '' };
 }
 
