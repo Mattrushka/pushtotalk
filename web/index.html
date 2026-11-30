@@ -67,6 +67,9 @@
       </section>
 
       <section id="channels-section" hidden>
+        <ul id="overview-nav" class="list" hidden>
+          <li><button id="open-overview" class="item">◎ Overview <span id="overview-count" class="meta" hidden></span></button></li>
+        </ul>
         <h2>Channels</h2>
         <ul id="channels" class="list"></ul>
         <form id="add-channel" class="inline-form">
@@ -89,6 +92,7 @@
 
       <div id="messages" class="messages" aria-live="polite"></div>
       <section id="setup" class="setup" hidden></section>
+      <section id="overview" class="overview" hidden></section>
 
       <form id="composer" class="composer" hidden>
         <div id="reply-bar" class="reply-bar" hidden></div>

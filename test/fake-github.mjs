@@ -23,9 +23,25 @@ export class FakeGitHub {
     const [owner, name] = fullName.split('/');
     this.repos.set(fullName.toLowerCase(), {
       owner, name, private: priv, default_branch: 'main', topics: [...topics],
-      writers: new Set([owner, ...writers]), objects: new Map(), refs: new Map(),
+      writers: new Set([owner, ...writers]), objects: new Map(), refs: new Map(), issues: new Map(), labels: new Map(),
     });
     return this;
+  }
+
+  /** Issues (and PRs: { pr: true, merged }) for the issues/labels/comments endpoints. */
+  addIssue(fullName, number, { title = `Issue ${number}`, state = 'open', assignees = [], labels = [], pr = false, merged = false, closedAt = null } = {}) {
+    const repo = this.repos.get(fullName.toLowerCase());
+    repo.issues.set(number, { number, title, state, assignees, labels: [...labels], pr, merged, closedAt, comments: [] });
+    for (const l of labels) if (!repo.labels.has(l.toLowerCase())) repo.labels.set(l.toLowerCase(), { name: l, color: 'cccccc' });
+    return this;
+  }
+  issueJson(repo, i) {
+    return {
+      number: i.number, title: i.title, state: i.state, closed_at: i.closedAt,
+      html_url: `https://github.com/${repo.owner}/${repo.name}/${i.pr ? 'pull' : 'issues'}/${i.number}`,
+      assignees: i.assignees.map((login) => ({ login })), labels: i.labels.map((name) => ({ name })),
+      ...(i.pr ? { pull_request: { merged_at: i.merged ? new Date(this.clock).toISOString() : null } } : {}),
+    };
   }
 
   sha(content) { return crypto.createHash('sha1').update(content + Math.random()).digest('hex'); }
@@ -193,6 +209,47 @@ export class FakeGitHub {
     if (method === 'PUT' && rest === '/topics') { repo.topics = body.names; return json(200, { names: repo.topics }); }
 
     let mm;
+    if (method === 'GET' && rest === '/issues') {
+      const perPage = Number(q.get('per_page') || 30);
+      const page = Number(q.get('page') || 1);
+      const all = [...repo.issues.values()].filter((i) => q.get('state') === 'all' || i.state === (q.get('state') || 'open'))
+        .sort((a, b) => b.number - a.number);
+      return json(200, all.slice((page - 1) * perPage, page * perPage).map((i) => this.issueJson(repo, i)));
+    }
+    if ((mm = /^\/issues\/(\d+)(\/.*)?$/.exec(rest))) {
+      const issue = repo.issues.get(Number(mm[1]));
+      if (!issue) return notFound();
+      const sub = mm[2] || '';
+      let lm;
+      if (method === 'GET' && sub === '') return json(200, this.issueJson(repo, issue));
+      if (method === 'GET' && sub === '/comments') return json(200, issue.comments);
+      if (method === 'POST' && sub === '/comments') {
+        const c = { id: issue.comments.length + 1, body: body.body, user: { login }, created_at: this.tick(),
+          html_url: `https://github.com/${repo.owner}/${repo.name}/issues/${issue.number}#issuecomment-${issue.comments.length + 1}` };
+        issue.comments.push(c);
+        return json(201, c);
+      }
+      if (method === 'POST' && sub === '/labels') {
+        for (const l of body.labels) {
+          if (!repo.labels.has(l.toLowerCase())) repo.labels.set(l.toLowerCase(), { name: l, color: 'ededed' }); // GitHub auto-creates
+          if (!issue.labels.includes(l)) issue.labels.push(l);
+        }
+        return json(200, issue.labels.map((name) => ({ name })));
+      }
+      if (method === 'DELETE' && (lm = /^\/labels\/(.+)$/.exec(sub))) {
+        const idx = issue.labels.findIndex((l) => l.toLowerCase() === lm[1].toLowerCase());
+        if (idx < 0) return notFound('Label does not exist');
+        issue.labels.splice(idx, 1);
+        return json(200, issue.labels.map((name) => ({ name })));
+      }
+      return notFound(`fake: no issue route for ${method} ${sub}`);
+    }
+    if (method === 'GET' && rest === '/labels') return json(200, [...repo.labels.values()]);
+    if (method === 'POST' && rest === '/labels') {
+      if (repo.labels.has(body.name.toLowerCase())) return json(422, { message: 'Validation Failed', errors: [{ code: 'already_exists' }] });
+      repo.labels.set(body.name.toLowerCase(), { name: body.name, color: body.color, description: body.description });
+      return json(201, repo.labels.get(body.name.toLowerCase()));
+    }
     if ((mm = /^\/contents\/(.+)$/.exec(rest))) {
       const path = mm[1];
       if (method === 'GET') {
@@ -205,6 +262,8 @@ export class FakeGitHub {
         const ref = `refs/heads/${repo.default_branch}`;
         const parent = repo.refs.get(ref);
         const entries = new Map(parent ? repo.objects.get(repo.objects.get(parent).tree).entries : []);
+        // like GitHub: updating an existing file needs its current sha
+        if (entries.has(path) && body.sha !== entries.get(path)) return json(409, { message: `${path} does not match ${body.sha || 'undefined'}` });
         entries.set(path, this.putBlob(repo, body.content));
         const commit = this.putCommit(repo, { message: body.message, tree: this.putTree(repo, entries), parents: parent ? [parent] : [], login });
         repo.refs.set(ref, commit);

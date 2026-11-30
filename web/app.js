@@ -2,7 +2,9 @@
 import {
   GitHubApi, getViewer, parseSpace, spaceName, checkSpace, initSpace, createSpace, inviteMember, discoverSpaces,
   listChannels, validateChannel, sendMessage, ChannelWatcher, getImage, IMAGE_TYPES, MAX_IMAGE_BYTES, messageMeta,
+  readSpaceConfig, channelAudience,
 } from '../core/ptt.js';
+import { issueThreads, fetchIssues, overview, SECTIONS } from '../core/issues.js';
 import { GITHUB_APP, appConfigured, installUrl } from '../core/app-config.js';
 import {
   createTokenAuth, tokenSetFromResponse, oauthErrorMessage, workerPost, authorizeUrl, pkceChallenge, randomString,
@@ -129,7 +131,12 @@ const state = {
   image: null,         // { base64, mime, url, size }
   pollTimer: null,
   setup: { name: '', result: null, busy: false, error: null, notice: null },
+  config: {},          // the space's ptt.json
+  ov: null,            // Overview: { watcher, issues, issuesAt, issuesError, threads, timer }
 };
+const OVERVIEW_KEY = '@overview';
+const OVERVIEW_POLL_MS = 15000;
+const ISSUES_REFRESH_MS = 120000;
 
 const spacesKey = () => `ptt.spaces.${state.viewer.login}`;
 const lastKey = () => `ptt.last.${state.viewer.login}`;
@@ -284,10 +291,13 @@ async function addSpace(input) {
 // ---------------------------------------------------------------------------
 
 function showView(view) {
-  $('messages').hidden = view !== 'chat';
+  if (view !== 'overview') stopOverview();
+  $('messages').hidden = view !== 'chat' && view !== 'thread';
   $('setup').hidden = view !== 'setup';
+  $('overview').hidden = view !== 'overview';
   const meta = state.spaceMeta[state.space] || {};
   $('composer').hidden = view !== 'chat' || meta.canWrite === false;
+  $('open-overview').parentElement.classList.toggle('active', view === 'overview' || view === 'thread');
   $('space-setup').hidden = view !== 'chat';
 }
 
@@ -511,20 +521,33 @@ async function selectSpace(name, channel) {
   } catch (err) {
     toast(err.message);
   }
+  state.config = {};
+  state.ov = null;
+  try { state.config = (await readSpaceConfig(state.api, parseSpace(name))).config; } catch (_) { /* no config: plain chat */ }
   const names = state.channels.map((c) => c.name);
+  $('overview-nav').hidden = !(state.config.issues || names.includes(tasksChannel()));
+  if (channel === OVERVIEW_KEY && !$('overview-nav').hidden) {
+    renderChannels();
+    return openOverview();
+  }
   const target = channel && names.includes(channel) ? channel : names.includes('general') ? 'general' : names[0] || 'general';
   if (!names.includes(target)) state.extraChannels.push(target);
   renderChannels();
   selectChannel(target);
 }
 
+const tasksChannel = () => state.config.tasksChannel || 'tasks';
+
 function renderChannels() {
   const all = [...state.channels];
   for (const c of state.extraChannels) if (!all.some((x) => x.name === c)) all.push({ name: c, members: [] });
   all.sort((a, b) => a.name.localeCompare(b.name));
+  const tag = { humans: 'humans only', agents: 'agents' };
   $('channels').replaceChildren(...all.map((c) => h('li', { class: c.name === state.channel ? 'active' : '' },
     h('button', { class: 'item', onclick: () => selectChannel(c.name) },
-      `# ${c.name}`, c.members.length ? h('span', { class: 'meta' }, String(c.members.length)) : null))));
+      `# ${c.name}`,
+      tag[channelAudience(state.config, c.name)] ? h('span', { class: 'meta' }, tag[channelAudience(state.config, c.name)]) : null,
+      c.members.length ? h('span', { class: 'meta' }, String(c.members.length)) : null))));
 }
 
 $('add-channel').addEventListener('submit', (e) => {
@@ -554,7 +577,8 @@ function selectChannel(name) {
   store.set(lastKey(), { space: state.space, channel: name });
   renderChannels();
   const meta = state.spaceMeta[state.space] || {};
-  setTitle(`# ${name}`, `${meta.private ? '🔒 ' : ''}${state.space} · branches chat/${name}/*`);
+  const hint = { agents: " · agents' work log: humans, see Overview", humans: ' · humans only: agents don\'t read or post here' }[channelAudience(state.config, name)] || '';
+  setTitle(`# ${name}`, `${meta.private ? '🔒 ' : ''}${state.space} · branches chat/${name}/*${hint}`);
   showView('chat');
   renderReplyBar();
   renderEmpty('Loading…');
@@ -684,6 +708,121 @@ function jumpTo(sha) {
   el.classList.remove('highlight');
   void el.offsetWidth;
   el.classList.add('highlight');
+}
+
+// ---------------------------------------------------------------------------
+// Overview: the space's issues by what they need (issues repo = source of truth, #tasks = agents' work log)
+// ---------------------------------------------------------------------------
+
+$('open-overview').addEventListener('click', () => openOverview());
+
+function stopOverview() {
+  if (state.ov) { clearTimeout(state.ov.timer); state.ov.timer = null; }
+}
+
+function openOverview() {
+  stopPolling();
+  state.watcher = null;
+  state.channel = null;
+  store.set(lastKey(), { space: state.space, channel: OVERVIEW_KEY });
+  renderChannels();
+  setTitle('Overview', state.config.issues ? `Issues of ${state.config.issues} · work log #${tasksChannel()}` : `Board tasks in #${tasksChannel()}`);
+  showView('overview');
+  closeNav();
+  if (!state.ov) state.ov = { watcher: new ChannelWatcher(state.api, parseSpace(state.space), tasksChannel()), issues: null, issuesAt: 0, issuesError: null, threads: new Map(), timer: null };
+  if (!state.ov.threads.size) $('overview').replaceChildren(h('div', { class: 'overview-inner' }, h('p', { class: 'muted' }, 'Loading…')));
+  else renderOverview();
+  pollOverview();
+}
+
+async function pollOverview() {
+  const ov = state.ov;
+  if (!ov) return;
+  clearTimeout(ov.timer);
+  let changed = false;
+  try {
+    const res = await ov.watcher.poll();
+    if (res.changed || !ov.threads.size) {
+      ov.threads = issueThreads(res.messages, { defaultRepo: state.config.issues || null, people: state.config.people || {} });
+      ov.messages = res.messages;
+      changed = true;
+    }
+    if (state.config.issues && Date.now() - ov.issuesAt > ISSUES_REFRESH_MS) {
+      ov.issuesAt = Date.now();
+      try { ov.issues = await fetchIssues(state.api, state.config.issues); ov.issuesError = null; } catch (e) { ov.issuesError = e; }
+      changed = true;
+    }
+  } catch (err) {
+    if (err.status === 401) return signOut('Your session expired. Sign in again.');
+  }
+  if (state.ov !== ov) return; // space switched meanwhile
+  if (changed && !$('overview').hidden) renderOverview();
+  if (!$('overview').hidden) ov.timer = setTimeout(() => (document.hidden ? null : pollOverview()), OVERVIEW_POLL_MS);
+}
+
+const STATUS_LABEL = {
+  open: 'open', claimed: 'claimed', 'in-progress': 'in progress', blocked: 'blocked', 'needs-human': 'needs a human', review: 'ready for review', done: 'done',
+};
+
+function renderOverview() {
+  const ov = state.ov;
+  const me = { identity: state.viewer.login, login: state.viewer.login };
+  const sections = overview(ov.threads, ov.issues, me, { people: state.config.people || {}, issuesRepo: state.config.issues || null });
+  $('overview-count').hidden = !sections.needsYou.length;
+  $('overview-count').textContent = String(sections.needsYou.length);
+  const notes = [];
+  if (!state.config.issues) notes.push('No issues repository configured for this space (ptt space set issues owner/repo): showing board tasks only.');
+  else if (ov.issuesError) {
+    notes.push(state.api.app
+      ? `Can't read the issues of ${state.config.issues}: the ${state.api.app.slug} app needs "Issues: Read" and access to that repository. Showing the board status only.`
+      : `Can't read the issues of ${state.config.issues} (${ov.issuesError.message}). Showing the board status only.`);
+  }
+  const blocks = SECTIONS.filter(([key]) => sections[key].length).map(([key, label]) => h('section', { class: `ov-section ${key}` },
+    h('h3', {}, label, ' ', h('span', { class: 'meta' }, `(${sections[key].length})`)),
+    ...sections[key].map((it) => overviewItem(it))));
+  $('overview').replaceChildren(h('div', { class: 'overview-inner' },
+    ...notes.map((n) => h('p', { class: 'ov-note' }, n)),
+    ...(blocks.length ? blocks : [h('p', { class: 'muted' }, 'Nothing open. Agents post their work in #tasks (ptt issue claim/update/ask/done).')])));
+}
+
+function overviewItem(it) {
+  const statusKey = it.state === 'closed' ? 'closed' : it.status || 'none';
+  const who = it.claimedBy || (it.status ? it.statusBy : null);
+  const thread = state.ov.threads.get(it.key);
+  const lastMeta = it.last ? messageMeta(it.last) : null;
+  return h('article', { class: `ov-item${it.forYou ? ' for-you' : ''}` },
+    h('div', { class: 'ov-title' },
+      it.url ? h('a', { href: it.url, target: '_blank', rel: 'noopener', title: 'Open on GitHub' }, it.number ? `#${it.number}` : 'task') : h('span', { class: 'muted' }, 'task'),
+      h('span', { class: 't' }, it.title)),
+    h('div', { class: 'ov-meta' },
+      h('span', { class: `chip st-${statusKey}` }, it.state === 'closed' ? 'closed' : STATUS_LABEL[it.status] || 'no agent yet'),
+      who ? h('span', { class: 'badge agent' }, who) : null,
+      it.needs.length ? h('span', { class: 'chip needs' }, `needs ${it.needs.join(', ')}`) : null,
+      it.pr ? h('span', {}, `PR #${it.pr}${it.prState ? ` (${it.prState})` : ''}`) : null,
+      it.assignees.length ? h('span', {}, `assigned: ${it.assignees.join(', ')}`) : null,
+      it.lastAt ? h('time', { datetime: it.lastAt, title: new Date(it.lastAt).toLocaleString() }, fmtTime(it.lastAt)) : null,
+      thread ? h('span', { class: 'ov-actions' }, h('button', { type: 'button', class: 'link', onclick: () => openThread(it) }, `Thread (${thread.messages.length})`)) : null),
+    lastMeta ? h('p', { class: 'ov-last', title: lastMeta.text }, `${lastMeta.from || it.last.author}: ${snippet(it.last)}`) : null);
+}
+
+function openThread(it) {
+  const thread = state.ov && state.ov.threads.get(it.key);
+  if (!thread) return;
+  stopOverview();
+  setTitle(it.number ? `#${it.number} ${it.title}` : it.title, `Board thread in #${tasksChannel()} · ${thread.messages.length} messages`);
+  showView('thread');
+  const byId = new Map((state.ov.messages || thread.messages).map((m) => [m.sha, m]));
+  let prev = null;
+  const nodes = thread.messages.map((m) => {
+    const grouped = prev && prev.author === m.author && agentOf(prev) === agentOf(m) && !m.replyTo;
+    prev = m;
+    return messageNode(m, byId, !grouped);
+  });
+  $('messages').replaceChildren(
+    h('div', { class: 'thread-back' }, h('button', { type: 'button', class: 'link', onclick: () => openOverview() }, '← Overview'),
+      it.url ? h('span', { class: 'muted' }, ' · ', h('a', { href: it.url, target: '_blank', rel: 'noopener' }, 'Issue on GitHub ↗')) : null),
+    ...nodes);
+  $('messages').scrollTop = 0;
 }
 
 // ---------------------------------------------------------------------------

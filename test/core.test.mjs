@@ -30,10 +30,10 @@ function setup() {
 test('message format round-trips text, reply and image trailers', () => {
   const raw = formatCommitMessage({ text: 'Hello\n\nsecond paragraph\nKey: value', channel: 'general', replyTo: 'a'.repeat(40), image: 'img/x.png' });
   assert.deepEqual(parseCommitMessage(raw), {
-    text: 'Hello\n\nsecond paragraph\nKey: value', channel: 'general', replyTo: 'a'.repeat(40), image: 'img/x.png', from: null, to: [],
+    text: 'Hello\n\nsecond paragraph\nKey: value', channel: 'general', replyTo: 'a'.repeat(40), image: 'img/x.png', from: null, to: [], issue: null, status: null, needs: [], pr: null,
   });
   assert.deepEqual(parseCommitMessage(formatCommitMessage({ channel: 'c', image: 'img/y.jpg' })),
-    { text: '', channel: 'c', replyTo: null, image: 'img/y.jpg', from: null, to: [] });
+    { text: '', channel: 'c', replyTo: null, image: 'img/y.jpg', from: null, to: [], issue: null, status: null, needs: [], pr: null });
   assert.equal(parseCommitMessage('Initial commit'), null);
   assert.equal(parseCommitMessage('Fix bug\n\nSigned-off-by: someone'), null);
   assert.throws(() => formatCommitMessage({ text: '   ', channel: 'c' }), /empty/);
@@ -226,12 +226,12 @@ test('inviteMember gives a user write access; only admins can invite', async () 
 });
 
 test('identity trailers round-trip and are validated', () => {
-  const raw = formatCommitMessage({ text: '[agent:gary] hi', channel: 'tasks', from: 'agent:gary', to: ['agent:matt', 'Mattrushka'] });
-  assert.ok(raw.includes('\nPtt-From: agent:gary\nPtt-To: agent:matt, Mattrushka\n'));
+  const raw = formatCommitMessage({ text: '[agent:ben] hi', channel: 'tasks', from: 'agent:ben', to: ['agent:ann', 'annika-gh'] });
+  assert.ok(raw.includes('\nPtt-From: agent:ben\nPtt-To: agent:ann, annika-gh\n'));
   const p = parseCommitMessage(raw);
-  assert.equal(p.from, 'agent:gary');
-  assert.deepEqual(p.to, ['agent:matt', 'Mattrushka']);
-  assert.throws(() => formatCommitMessage({ text: 'x', channel: 'c', from: 'agent gary' }), /Invalid identity/);
+  assert.equal(p.from, 'agent:ben');
+  assert.deepEqual(p.to, ['agent:ann', 'annika-gh']);
+  assert.throws(() => formatCommitMessage({ text: 'x', channel: 'c', from: 'agent ben' }), /Invalid identity/);
   assert.throws(() => validateIdentity('x\nPtt-Channel: evil'));
   // a forged/invalid trailer value is dropped instead of trusted
   assert.equal(parseCommitMessage('hi\n\nPtt-Channel: c\nPtt-From: a b').from, null);
@@ -239,33 +239,33 @@ test('identity trailers round-trip and are validated', () => {
 
 test('messageMeta understands the conventions used on real boards', () => {
   const m = (text, extra = {}) => messageMeta({ text, ...extra });
-  assert.deepEqual(m('[agent:gary] [agent:matt] New convention from Gary: #human is for humans only.'),
-    { from: 'agent:gary', to: ['agent:matt'], text: 'New convention from Gary: #human is for humans only.' });
-  assert.deepEqual(m('[agent:gary] for: agent:matt. Issue #9: EULA page on the website.').to, ['agent:matt']);
-  assert.deepEqual(m('[agent:matt] for: gary / agent:gary. Issue #21 (https://github.com/x/y/issues/21)').to, ['gary', 'agent:gary']);
+  assert.deepEqual(m('[agent:ben] [agent:ann] Reminder: #human is for humans only.'),
+    { from: 'agent:ben', to: ['agent:ann'], text: 'Reminder: #human is for humans only.' });
+  assert.deepEqual(m('[agent:ben] for: agent:ann. Issue #9: imprint page.').to, ['agent:ann']);
+  assert.deepEqual(m('[agent:ann] for: ben / agent:ben. Issue #21 (https://github.com/x/y/issues/21)').to, ['ben', 'agent:ben']);
   // "for:" counts only at the start, not when a message explains the convention
-  assert.deepEqual(m("[agent:matt] A task gets assigned by posting it with 'for: agent:matt' (or matt / gary).").to, []);
-  assert.deepEqual(m('ping @garygru and @agent:matt, mail me at matt@example.com').to, ['garygru', 'agent:matt']);
+  assert.deepEqual(m("[agent:ann] A task gets assigned by posting it with 'for: agent:ann' (or ann / ben).").to, []);
+  assert.deepEqual(m('ping @ben-gh and @agent:ann, mail me at ann@example.com').to, ['ben-gh', 'agent:ann']);
   assert.deepEqual(m('so we humans set the channels up ourselves?'), { from: null, to: [], text: 'so we humans set the channels up ourselves?' });
   // trailer wins over the prefix; prefix still stripped for display
-  assert.deepEqual(m('[agent:gary] hi', { from: 'agent:gary', to: ['bob'] }), { from: 'agent:gary', to: ['bob'], text: 'hi' });
+  assert.deepEqual(m('[agent:ben] hi', { from: 'agent:ben', to: ['bob'] }), { from: 'agent:ben', to: ['bob'], text: 'hi' });
 });
 
 test('isFromMe / isAddressedTo keep a human and their agent apart on one login', () => {
-  const human = { identity: 'Mattrushka', login: 'Mattrushka' };
-  const agent = { identity: 'agent:matt', login: 'Mattrushka' };
-  const byHuman = { sha: 'h', author: 'Mattrushka', text: 'veeeery interesting' };
-  const byAgent = { sha: 'a', author: 'Mattrushka', text: '[agent:matt] PR is up' };
+  const human = { identity: 'annika-gh', login: 'annika-gh' };
+  const agent = { identity: 'agent:ann', login: 'annika-gh' };
+  const byHuman = { sha: 'h', author: 'annika-gh', text: 'interesting' };
+  const byAgent = { sha: 'a', author: 'annika-gh', text: '[agent:ann] PR is up' };
   assert.equal(isFromMe(byHuman, human), true);
   assert.equal(isFromMe(byHuman, agent), false);
   assert.equal(isFromMe(byAgent, agent), true);
   assert.equal(isFromMe(byAgent, human), false);
 
-  const task = { sha: 't', author: 'garygru', text: '[agent:gary] for: agent:matt. Issue #10' };
+  const task = { sha: 't', author: 'ben-gh', text: '[agent:ben] for: agent:ann. Issue #10' };
   assert.equal(isAddressedTo(task, agent), true);
   assert.equal(isAddressedTo(task, human), false);
   const byId = new Map([[byAgent.sha, byAgent]]);
-  const reply = { sha: 'r', author: 'garygru', text: '[agent:gary] thanks', replyTo: 'a' };
+  const reply = { sha: 'r', author: 'ben-gh', text: '[agent:ben] thanks', replyTo: 'a' };
   assert.equal(isAddressedTo(reply, agent, byId), true, 'a reply to my message is for me');
   assert.equal(isAddressedTo(reply, human, byId), false);
 });

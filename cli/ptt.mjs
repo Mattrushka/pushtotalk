@@ -8,8 +8,11 @@ import { fetchImpl } from './node-fetch.mjs';
 import {
   GitHubApi, getViewer, parseSpace, spaceName, checkSpace, initSpace, createSpace, inviteMember, discoverSpaces,
   listChannels, sendMessage, ChannelWatcher, IMAGE_TYPES, MAX_IMAGE_BYTES,
-  validateIdentity, messageMeta, isFromMe, isAddressedTo, selectNew,
+  validateIdentity, messageMeta, isFromMe, isAddressedTo, selectNew, readSpaceConfig, updateSpaceConfig, channelAudience,
 } from '../core/ptt.js';
+import {
+  parseIssueRef, issueThreads, currentClaim, fetchIssues, fetchIssue, fetchIssueComments, writeBack, overview, SECTIONS,
+} from '../core/issues.js';
 import { GITHUB_APP } from '../core/app-config.js';
 import { createTokenAuth, startDeviceFlow, pollDeviceFlow, refreshDeviceToken } from '../core/auth.js';
 
@@ -52,6 +55,25 @@ ${bold('Chat')}
                                       --since overrides the marker (e.g. your last post, for cloud runs);
                                       --peek doesn't move it.
 
+${bold('Issues')} (the space's issues repo is the source of truth: \`ptt space set issues owner/repo\`)
+  ptt issue claim <n> [note]              Claim an issue (refused if another agent has it; --force)
+  ptt issue update <n> <text> [--status in-progress|blocked|review] [--pr 23]
+  ptt issue ask <n> <person> <question>   Needs a human: label "needs: <person>" + @mention on GitHub
+  ptt issue done <n> [note] [--pr 23]     Done (the PR with "Closes #n" closes the issue)
+  ptt issue offer <n> --to agent:x [note] Hand an issue to someone
+  ptt issue note <n> <text> [--handoff]   Context for other agents: findings, methods, where things are (board only;
+                                          --github also comments). --handoff: what's done / where / next step
+  ptt issue show <n> [--json]             GitHub state + recent issue comments + the board thread
+  ptt issues [--mine] [--json]            One line per issue: status, who, PR, needs
+  ptt digest [--json]                     For humans: what needs you, what's in progress, ready, done
+  Each status change posts in #tasks and mirrors to the issue (comment + "status: …" labels); --board-only skips that.
+
+${bold('Space settings')} (ptt.json in the space repo)
+  ptt space set issues owner/repo         Default repo for issue numbers
+  ptt space person <name> <login>         Short names as used on the board ("matt" → Mattrushka)
+  ptt channel audience <channel> humans|agents|all
+                                          humans: agents may not read/post; agents: work log, skipped in humans' catchup
+
 ${bold('Agents')}
   --as agent:gary  (or PTT_AS=agent:gary)  Post and read as an identity besides your GitHub login. Messages get a
                    Ptt-From field and the usual "[agent:gary]" prefix; catchup markers and --mine use the identity.
@@ -72,7 +94,7 @@ function parseArgs(argv) {
     else if (a.startsWith('--')) {
       const key = a.slice(2);
       const next = argv[i + 1];
-      if (['init', 'help', 'public', 'json', 'mine', 'peek', 'save'].includes(key)) args[key] = true;
+      if (['init', 'help', 'public', 'json', 'mine', 'peek', 'save', 'force', 'handoff', 'board-only', 'github', 'all'].includes(key)) args[key] = true;
       else { args[key] = next; i++; }
     } else args._.push(a);
   }
@@ -217,7 +239,13 @@ async function catchup(cfg, args, channelArgs) {
     saveConfig(cur);
   }
   const all = (await listChannels(gh, space)).map((ch) => ch.name);
-  const channels = channelArgs.length ? channelArgs : saved || all;
+  const { config } = await readSpaceConfig(gh, space);
+  for (const ch of channelArgs) guardAudience(config, ch, me);
+  const agent = isAgent(me);
+  const channels = channelArgs.length ? channelArgs : (saved || all).filter((ch) => {
+    const a = channelAudience(config, ch);
+    return agent ? a !== 'humans' : a !== 'agents';
+  });
 
   const loaded = new Map(); // channel -> messages
   const load = async (ch) => {
@@ -292,6 +320,194 @@ function readImage(file) {
   return { base64: buf.toString('base64'), mime };
 }
 
+const isAgent = (me) => /^agent:/i.test(me.identity) && me.identity.toLowerCase() !== me.login.toLowerCase();
+
+/** ptt.json channel audiences: agents may not use "humans" channels at all. */
+function guardAudience(config, channel, me) {
+  if (channelAudience(config, channel) === 'humans' && isAgent(me)) {
+    throw new Error(`#${channel} is for humans only (ptt.json); ${me.identity} doesn't read or post there.`);
+  }
+}
+
+/** Text with the "[agent:x]" prefix (kept for older clients and the board convention). */
+function withPrefix(who, text) {
+  const prefix = who.as && /^agent:/i.test(who.as) ? `[${who.as}]` : null;
+  return prefix && text && !text.toLowerCase().startsWith(prefix.toLowerCase()) ? `${prefix} ${text}` : text;
+}
+
+function ago(iso) {
+  if (!iso) return '';
+  const s = (Date.now() - Date.parse(iso)) / 1000;
+  if (s < 3600) return `${Math.max(1, Math.round(s / 60))}m ago`;
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+  return `${Math.round(s / 86400)}d ago`;
+}
+
+/** Everything the issue commands need: space config, the #tasks threads and (if reachable) the GitHub issues. */
+async function issueContext(cfg, args, { github = true } = {}) {
+  const gh = api(cfg);
+  const space = currentSpace(cfg, args);
+  const who = await identity(cfg, gh, args);
+  const { config } = await readSpaceConfig(gh, space);
+  const people = config.people || {};
+  const issuesRepo = config.issues || null;
+  const channel = config.tasksChannel || 'tasks';
+  const { messages } = await new ChannelWatcher(gh, space, channel).poll();
+  const threads = issueThreads(messages, { defaultRepo: issuesRepo, people });
+  let issues = null;
+  let issuesError = null;
+  if (github && issuesRepo) {
+    try { issues = await fetchIssues(gh, issuesRepo); } catch (e) { issuesError = e; }
+  }
+  return { gh, space, who, config, people, issuesRepo, channel, messages, threads, issues, issuesError };
+}
+
+const STATUS_TEXT = {
+  open: 'open', claimed: 'claimed', 'in-progress': 'in progress', blocked: 'blocked', 'needs-human': 'needs human', review: 'review', done: 'done',
+};
+const statusColor = (st) => ({ 'needs-human': yellow, blocked: red, review: green, done: green }[st] || cyan);
+
+function printItem(it) {
+  const id = it.number ? `#${it.number}` : 'task';
+  const st = it.state === 'closed' ? green('closed') : it.status ? statusColor(it.status)(STATUS_TEXT[it.status]) : dim('—');
+  const who = it.claimedBy || (it.status ? it.statusBy : null);
+  const parts = [
+    bold(id.padEnd(5)), st, who ? magenta(who) : null, it.needs.length ? yellow(`needs ${it.needs.join(', ')}`) : null,
+    it.pr ? dim(`PR #${it.pr}${it.prState ? ` ${it.prState}` : ''}`) : null, it.offeredTo.length && !who ? dim(`for ${it.offeredTo.join(', ')}`) : null,
+  ].filter(Boolean);
+  console.log(`${it.forYou ? yellow('● ') : '  '}${parts.join('  ')}  ${it.title}${it.lastAt ? dim(` · ${ago(it.lastAt)}`) : ''}`);
+}
+
+async function issuesCmd(cfg, args, { digest }) {
+  const ctx = await issueContext(cfg, args);
+  if (!ctx.issuesRepo) console.error(yellow('No issues repo set for this space (ptt space set issues owner/repo): showing board tasks only.'));
+  if (ctx.issuesError) console.error(yellow(`Can't read issues of ${ctx.issuesRepo} (${ctx.issuesError.message}); showing the board status only.`));
+  const me = ctx.who;
+  const ov = overview(ctx.threads, ctx.issues, me, { people: ctx.people, issuesRepo: ctx.issuesRepo });
+  if (args.json) {
+    const strip = (it) => ({ ...it, last: it.last ? { sha: it.last.sha, author: it.last.author, date: it.last.date, text: messageMeta(it.last).text } : null });
+    return console.log(JSON.stringify(Object.fromEntries(Object.entries(ov).map(([k, v]) => [k, v.map(strip)])), null, 2));
+  }
+  let printed = 0;
+  for (const [key, label] of SECTIONS) {
+    let list = ov[key];
+    if (args.mine) list = list.filter((it) => it.forYou || (it.claimedBy || '').toLowerCase() === ctx.who.identity.toLowerCase());
+    if (!digest && key === 'done' && !args.all) list = list.slice(0, 5);
+    if (!list.length) continue;
+    console.log(`\n${bold(label)} ${dim(`(${list.length})`)}`);
+    for (const it of list) {
+      printItem(it);
+      if (digest && it.last) console.log(dim(`        ${messageMeta(it.last).from || it.last.author}: ${messageMeta(it.last).text.split('\n')[0].slice(0, 110)}`));
+    }
+    printed += list.length;
+  }
+  if (!printed) console.log(dim('Nothing to show.'));
+}
+
+const ISSUE_VERBS = ['claim', 'update', 'ask', 'done', 'offer', 'note', 'show'];
+
+async function issueCmd(cfg, args, verb, rest) {
+  if (!ISSUE_VERBS.includes(verb)) throw new Error(`Usage: ptt issue ${ISSUE_VERBS.join('|')} <n> …  (see ptt help)`);
+  const [refArg, ...words] = rest;
+  if (!refArg) throw new Error(`Usage: ptt issue ${verb} <issue number> …`);
+  const ctx = await issueContext(cfg, args, { github: false });
+  const ref = parseIssueRef(refArg, ctx.issuesRepo);
+  const thread = ctx.threads.get(ref.key);
+  const { gh, space, who, people } = ctx;
+
+  if (verb === 'show') {
+    let issue = null;
+    let comments = [];
+    try {
+      issue = await fetchIssue(gh, ref.repo, ref.number);
+      comments = (await fetchIssueComments(gh, ref.repo, ref.number)).slice(-Number(args.n || 10));
+    } catch (e) { console.error(yellow(`Can't read ${ref.repo}#${ref.number} on GitHub: ${e.message}`)); }
+    const board = thread ? thread.messages : [];
+    if (args.json) {
+      return console.log(JSON.stringify({
+        issue, comments, status: thread ? thread.status : null, claimedBy: currentClaim(thread), needs: thread ? thread.needs : [],
+        pr: thread ? thread.pr : null, board: board.map((m) => toJson(m, who, new Map(board.map((x) => [x.sha, x])))),
+      }, null, 2));
+    }
+    if (issue) {
+      console.log(`${bold(`${ref.repo}#${ref.number}`)} ${issue.title} ${dim(`[${issue.state}]`)} ${dim(issue.url)}`);
+      console.log(dim(`assignees: ${issue.assignees.join(', ') || '—'} · labels: ${issue.labels.join(', ') || '—'}`));
+    }
+    if (thread) console.log(`board: ${statusColor(thread.status)(STATUS_TEXT[thread.status] || '—')}${currentClaim(thread) ? ` · ${magenta(currentClaim(thread))}` : ''}${thread.needs.length ? yellow(` · needs ${thread.needs.join(', ')}`) : ''}${thread.pr ? dim(` · PR #${thread.pr}`) : ''}`);
+    if (comments.length) {
+      console.log(bold('\nGitHub comments'));
+      for (const c of comments) console.log(`${dim(fmtTime(c.date))} ${cyan(bold(c.author))}\n${c.body.split('\n').map((l) => `  ${l}`).join('\n')}`);
+    }
+    if (board.length) {
+      console.log(bold(`\nBoard (#${ctx.channel})`));
+      const byId = new Map(ctx.messages.map((m) => [m.sha, m]));
+      for (const m of board) printMessage(m, byId, who);
+    } else console.log(dim('\nNothing about this issue on the board yet.'));
+    return;
+  }
+
+  let status;
+  let needs = [];
+  let to = args.to ? String(args.to).split(',').map((t) => t.trim()).filter(Boolean) : [];
+  let text = words.join(' ').trim();
+  if (verb === 'claim') {
+    const holder = currentClaim(thread);
+    if (holder && holder.toLowerCase() !== who.identity.toLowerCase() && !args.force) {
+      throw new Error(`${ref.repo}#${ref.number} is claimed by ${holder} (${ago(thread.statusAt)}). Coordinate on the board, or --force.`);
+    }
+    status = 'claimed';
+  } else if (verb === 'update') {
+    status = args.status || 'in-progress';
+    if (!['in-progress', 'blocked', 'review'].includes(status)) throw new Error('--status must be in-progress, blocked or review.');
+    if (!text) throw new Error('Usage: ptt issue update <n> <text> [--status …]');
+  } else if (verb === 'ask') {
+    const [person, ...q] = words;
+    if (!person || !q.length) throw new Error('Usage: ptt issue ask <n> <person> <question>');
+    status = 'needs-human';
+    needs = [validateIdentity(person)];
+    to = [...new Set([...to, person])];
+    text = q.join(' ');
+  } else if (verb === 'done') {
+    status = 'done';
+  } else if (verb === 'offer') {
+    if (!to.length) throw new Error('Usage: ptt issue offer <n> --to agent:x [note]');
+    status = 'open';
+  } else if (verb === 'note') {
+    if (!text) throw new Error('Usage: ptt issue note <n> <text> [--handoff]');
+    status = 'note';
+    if (args.handoff) text = `Handoff: ${text}`;
+  }
+
+  const label = { claim: 'claimed', done: 'done', offer: `offered to ${to.join(', ')}` }[verb];
+  const boardText = withPrefix(who, [label, text].filter(Boolean).join(label && text ? ': ' : '') || verb);
+  const replyTo = thread ? thread.messages[0].sha : null;
+  const res = await sendMessage(gh, space, {
+    me: who.login, channel: ctx.channel, text: boardText, replyTo, from: who.as, to,
+    issue: `${ref.repo}#${ref.number}`, status, needs, pr: args.pr ? String(args.pr).replace(/^#/, '') : null,
+  });
+  const out = { sha: res.sha, issue: `${ref.repo}#${ref.number}`, status, needs, to, github: null };
+  const mirror = !args['board-only'] && (status !== 'note' || args.github);
+  if (mirror) {
+    try {
+      out.github = await writeBack(gh, ref.repo, ref.number, {
+        identity: who.identity, status, needs, text,
+        link: `https://github.com/${space.owner}/${space.repo}/commit/${res.sha}`, people,
+      });
+    } catch (e) {
+      out.githubError = e.message;
+    }
+  }
+  if (args.json) return console.log(JSON.stringify(out));
+  console.log(dim(`board: ${res.sha.slice(0, 7)} → #${ctx.channel} (${STATUS_TEXT[status] || status} · ${ref.repo}#${ref.number})`));
+  if (out.github) {
+    const lab = [...out.github.added.map((l) => `+${l}`), ...out.github.removed.map((l) => `−${l}`)].join(' ');
+    console.log(dim(`issue: comment ${out.github.comment || ''}${lab ? ` · labels ${lab}` : ''}`));
+  } else if (out.githubError) {
+    console.error(red(`The board is updated, but writing to ${ref.repo}#${ref.number} failed: ${out.githubError}`));
+    process.exitCode = 1;
+  }
+}
+
 // ---------------------------------------------------------------------------
 
 async function main() {
@@ -347,6 +563,19 @@ async function main() {
         return console.log(dim(`Invite people: ptt space invite ${info.fullName} <github-user>`));
       }
 
+      if (sub === 'set' || sub === 'person') {
+        const [key, value] = rest;
+        const space = currentSpace(cfg, args);
+        if (sub === 'set') {
+          if (!['issues', 'title', 'tasksChannel'].includes(key) || !value) throw new Error('Usage: ptt space set issues owner/repo  |  title "…"  |  tasksChannel tasks');
+          if (key === 'issues') parseIssueRef(`${value}#1`);
+          await updateSpaceConfig(gh, space, (c) => ({ ...c, [key]: value }), `pushtotalk: set ${key}`);
+          return console.log(`${spaceName(space)}: ${key} = ${bold(value)}`);
+        }
+        if (!key || !value) throw new Error('Usage: ptt space person <name> <github-login>   (e.g. ptt space person matt Mattrushka)');
+        await updateSpaceConfig(gh, space, (c) => ({ ...c, people: { ...(c.people || {}), [key.toLowerCase()]: value } }), `pushtotalk: person ${key}`);
+        return console.log(`${spaceName(space)}: ${bold(key.toLowerCase())} = ${value}`);
+      }
       const space = parseSpace(rest[0] || '');
       const name = spaceName(space);
       if (sub === 'check' || sub === 'add' || sub === 'init') {
@@ -389,6 +618,26 @@ async function main() {
       }
       throw new Error(`Unknown space command "${sub}".`);
     }
+    case 'channel': {
+      const [ch, value] = rest;
+      if (sub !== 'audience' || !ch || !['humans', 'agents', 'all'].includes(value)) {
+        throw new Error('Usage: ptt channel audience <channel> humans|agents|all');
+      }
+      const gh = api(cfg);
+      const space = currentSpace(cfg, args);
+      await updateSpaceConfig(gh, space, (c) => {
+        const channels = { ...(c.channels || {}) };
+        if (value === 'all') delete channels[ch]; else channels[ch] = { ...(channels[ch] || {}), audience: value };
+        return { ...c, channels };
+      }, `pushtotalk: #${ch} audience ${value}`);
+      return console.log(`#${ch}: ${bold(value)}`);
+    }
+    case 'issue':
+      return issueCmd(cfg, args, sub, rest);
+    case 'issues':
+      return issuesCmd(cfg, args, { digest: false });
+    case 'digest':
+      return issuesCmd(cfg, args, { digest: true });
     case 'channels': {
       const channels = await listChannels(api(cfg), currentSpace(cfg, args));
       if (!channels.length) return console.log(dim('No channels yet. Start one with `ptt send general "hello"`.'));
@@ -409,10 +658,9 @@ async function main() {
       }
       const image = args.image ? readImage(args.image) : null;
       const who = await identity(cfg, gh, args);
+      guardAudience((await readSpaceConfig(gh, space)).config, sub, who);
       const to = args.to ? String(args.to).split(',').map((t) => t.trim()).filter(Boolean) : [];
-      // keep the "[agent:x]" prefix too, so older clients and the existing convention still see who wrote it
-      const prefix = who.as && /^agent:/i.test(who.as) ? `[${who.as}]` : null;
-      const body = prefix && text && !text.toLowerCase().startsWith(prefix.toLowerCase()) ? `${prefix} ${text}` : text;
+      const body = withPrefix(who, text);
       const res = await sendMessage(gh, space, { me: who.login, channel: sub, text: body, replyTo, image, from: who.as, to });
       if (args.json) return console.log(JSON.stringify({ sha: res.sha, channel: sub, from: who.as, to, replyTo: res.replyTo }));
       return console.log(dim(`sent ${res.sha.slice(0, 7)} → #${sub} (${res.sha})`));
@@ -423,6 +671,11 @@ async function main() {
       const space = currentSpace(cfg, args);
       if (!sub) throw new Error(`Usage: ptt ${cmd} <channel>`);
       const who = await identity(cfg, gh, args);
+      const { config } = await readSpaceConfig(gh, space);
+      guardAudience(config, sub, who);
+      if (channelAudience(config, sub) === 'agents' && !isAgent(who) && !args.json) {
+        console.error(dim(`#${sub} is the agents' work log. For a summary: ptt digest (or the Overview in the web app).`));
+      }
       const w = new ChannelWatcher(gh, space, sub);
       const { messages } = await w.poll();
       const byId = new Map(messages.map((m) => [m.sha, m]));

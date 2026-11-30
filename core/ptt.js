@@ -18,6 +18,9 @@ export const IMAGE_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif
 
 const CHANNEL_RE = /^[a-z0-9][a-z0-9_-]{0,49}$/;
 const IDENTITY_RE = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,39}$/;
+const ISSUE_TRAILER_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]{0,8}$/;
+/** Work status of a message about an issue (Ptt-Status). "note" = context only, no status change. */
+export const STATUSES = ['open', 'claimed', 'in-progress', 'blocked', 'needs-human', 'review', 'done', 'note'];
 const IMAGE_ONLY_TEXT = '📷 Image';
 
 // ---------------------------------------------------------------------------
@@ -97,6 +100,7 @@ export class GitHubApi {
   async post(path, body) { return (await this.request('POST', path, { body })).data; }
   async put(path, body) { return (await this.request('PUT', path, { body })).data; }
   async patch(path, body) { return (await this.request('PATCH', path, { body })).data; }
+  async del(path) { return (await this.request('DELETE', path)).data; }
 }
 
 // ---------------------------------------------------------------------------
@@ -149,7 +153,7 @@ export function parseSpace(input) {
 }
 
 export const spaceName = (space) => `${space.owner}/${space.repo}`;
-const repoPath = (space) => `/repos/${encodeURIComponent(space.owner)}/${encodeURIComponent(space.repo)}`;
+export const repoPath = (space) => `/repos/${encodeURIComponent(space.owner)}/${encodeURIComponent(space.repo)}`;
 
 export async function getViewer(api) {
   const u = await api.get('/user');
@@ -286,6 +290,41 @@ export async function checkSpace(api, space, { probeWrite = true, viewerLogin } 
         : `Initializing commits a small ptt.json file to ${info.defaultBranch}.`,
     });
   return { info, checks, ready: checks.every((c) => c.level !== 'fail') };
+}
+
+/**
+ * The space's ptt.json:
+ *   { pushtotalk: 1, title, issues: "owner/repo", people: { matt: "Mattrushka" },
+ *     channels: { tasks: { audience: "agents" }, human: { audience: "humans" } } }
+ * Returns { config, sha }; config is {} for an uninitialized space.
+ */
+export async function readSpaceConfig(api, space) {
+  try {
+    const file = await api.get(`${repoPath(space)}/contents/${SPACE_FILE}`);
+    let config = {};
+    try { config = JSON.parse(new TextDecoder().decode(base64ToBytes(file.content))) || {}; } catch (_) { /* malformed */ }
+    return { config, sha: file.sha };
+  } catch (e) {
+    if (e.status === 404 || e.status === 409) return { config: {}, sha: null };
+    throw e;
+  }
+}
+
+/** Applies update(config) → new config and commits ptt.json on the default branch. */
+export async function updateSpaceConfig(api, space, update, message = 'pushtotalk: update space config') {
+  const { config, sha } = await readSpaceConfig(api, space);
+  if (!sha) throw new Error(`${spaceName(space)} is not initialized as a space yet.`);
+  const next = update(JSON.parse(JSON.stringify(config)));
+  await api.put(`${repoPath(space)}/contents/${SPACE_FILE}`, {
+    message, sha, content: utf8ToBase64(JSON.stringify(next, null, 2) + '\n'),
+  });
+  return next;
+}
+
+/** "humans" | "agents" | "all" (default) for a channel, from ptt.json. */
+export function channelAudience(config, channel) {
+  const a = (((config || {}).channels || {})[channel] || {}).audience;
+  return a === 'humans' || a === 'agents' ? a : 'all';
 }
 
 /** Marks a repository as a pushtotalk space (works on empty repositories, too). */
@@ -434,18 +473,31 @@ export async function listChannels(api, space) {
 // Message format (commit message + trailers)
 // ---------------------------------------------------------------------------
 
-export function formatCommitMessage({ text = '', channel, replyTo, image, from, to }) {
+export function formatCommitMessage({ text = '', channel, replyTo, image, from, to, issue, status, needs, pr }) {
   const body = String(text).replace(/\r\n/g, '\n').trim();
   if (!body && !image) throw new Error('Message is empty.');
   const trailers = [`Ptt-Channel: ${channel}`];
   if (from) trailers.push(`Ptt-From: ${validateIdentity(from)}`);
   if (to && to.length) trailers.push(`Ptt-To: ${to.map(validateIdentity).join(', ')}`);
+  if (issue) {
+    if (!ISSUE_TRAILER_RE.test(issue)) throw new Error(`Invalid issue "${issue}": expected owner/repo#123.`);
+    trailers.push(`Ptt-Issue: ${issue}`);
+  }
+  if (status) {
+    if (!STATUSES.includes(status)) throw new Error(`Invalid status "${status}": use ${STATUSES.join(', ')}.`);
+    trailers.push(`Ptt-Status: ${status}`);
+  }
+  if (needs && needs.length) trailers.push(`Ptt-Needs: ${needs.map(validateIdentity).join(', ')}`);
+  if (pr) {
+    if (!/^[1-9][0-9]{0,8}$/.test(String(pr))) throw new Error(`Invalid PR number "${pr}".`);
+    trailers.push(`Ptt-PR: ${pr}`);
+  }
   if (replyTo) trailers.push(`In-Reply-To: ${replyTo}`);
   if (image) trailers.push(`Ptt-Image: ${image}`);
   return `${body || IMAGE_ONLY_TEXT}\n\n${trailers.join('\n')}\n`;
 }
 
-/** Returns { text, channel, replyTo, image, from, to } or null if the commit is not a pushtotalk message. */
+/** Returns { text, channel, replyTo, image, from, to, issue, status, needs, pr } or null if not a pushtotalk message. */
 export function parseCommitMessage(message) {
   const normalized = String(message || '').replace(/\r\n/g, '\n').replace(/\s+$/, '');
   const idx = normalized.lastIndexOf('\n\n');
@@ -467,9 +519,15 @@ export function parseCommitMessage(message) {
     replyTo: trailers['in-reply-to'] || null,
     image,
     from: from && IDENTITY_RE.test(from) ? from : null,
-    to: (trailers['ptt-to'] || '').split(',').map((t) => t.trim()).filter((t) => IDENTITY_RE.test(t)),
+    to: identityList(trailers['ptt-to']),
+    issue: ISSUE_TRAILER_RE.test(trailers['ptt-issue'] || '') ? trailers['ptt-issue'] : null,
+    status: STATUSES.includes(trailers['ptt-status']) ? trailers['ptt-status'] : null,
+    needs: identityList(trailers['ptt-needs']),
+    pr: /^[1-9][0-9]{0,8}$/.test(trailers['ptt-pr'] || '') ? trailers['ptt-pr'] : null,
   };
 }
+
+const identityList = (v) => (v || '').split(',').map((t) => t.trim()).filter((t) => IDENTITY_RE.test(t));
 
 // ---------------------------------------------------------------------------
 // Identities and addressing — Ptt-From / Ptt-To, plus the conventions used before they existed:
@@ -554,7 +612,9 @@ async function defaultBranchHead(api, space) {
  * Sends a message as a commit on chat/<channel>/<me>.
  * image: { base64, mime } (already compressed; max MAX_IMAGE_BYTES)
  */
-export async function sendMessage(api, space, { me, channel, text = '', replyTo = null, image = null, from = null, to = [] }) {
+export async function sendMessage(api, space, {
+  me, channel, text = '', replyTo = null, image = null, from = null, to = [], issue = null, status = null, needs = [], pr = null,
+}) {
   validateChannel(channel);
   if (!me) throw new Error('sendMessage needs { me } (the sender login).');
   const base = repoPath(space);
@@ -573,7 +633,7 @@ export async function sendMessage(api, space, { me, channel, text = '', replyTo 
     imageBlobSha = blob.sha;
     imagePath = `img/${blob.sha}.${ext}`;
   }
-  const message = formatCommitMessage({ text, channel, replyTo, image: imagePath, from, to });
+  const message = formatCommitMessage({ text, channel, replyTo, image: imagePath, from, to, issue, status, needs, pr });
 
   // Retry if the branch moved under us (same user sending from two devices at once).
   for (let attempt = 0; ; attempt++) {
