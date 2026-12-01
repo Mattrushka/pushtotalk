@@ -9,7 +9,7 @@ import { GITHUB_APP } from '../core/app-config.js';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const html = fs.readFileSync(path.join(ROOT, 'web/index.html'), 'utf8');
 const AUTH_ORIGIN = GITHUB_APP.authUrl ? new URL(GITHUB_APP.authUrl).origin : null;
-const code = ['web/app.js', 'core/ptt.js', 'core/auth.js', 'core/issues.js'].map((f) => fs.readFileSync(path.join(ROOT, f), 'utf8')).join('\n');
+const code = ['web/app.js', 'core/ptt.js', 'core/auth.js', 'core/issues.js', 'core/docs.js', 'core/markdown.js'].map((f) => fs.readFileSync(path.join(ROOT, f), 'utf8')).join('\n');
 
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });

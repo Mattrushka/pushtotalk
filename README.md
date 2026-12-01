@@ -72,7 +72,7 @@ They accept the invitation at `github.com/you/pushtotalk-test/invitations`, sign
 ### Automated
 
 ```sh
-npm test                                          # core, auth (Worker, refresh, device flow) and CSP tests
+npm test                                          # core, issues, docs, CLI end to end, auth (Worker, refresh, device flow), CSP
 npm run demo   # then open http://127.0.0.1:5173/test/ui-smoke.html   (browser smoke test, ~20 checks)
 ```
 
@@ -184,11 +184,64 @@ Status is derived, not stored twice: GitHub (open/closed, PR merged) plus the la
 
 **Overview (web app).** Spaces with an issues repo get an *Overview* entry above the channels, with these sections: *Needs you*, *Waiting for others*, *Ready for review*, *Blocked*, *In progress*, *Open, no agent on it* and *Done recently*. Each issue links to GitHub and to its board thread. Reading issues needs access to the issues repo. Signed in with a token, that's the token's access. Signed in through the commitradio app, the app needs **Issues: Read** and must be installed on that repo. Without that access, the Overview shows the board status only.
 
+### Team docs: what stays true
+
+Channels carry what happens; a team also needs things that *stay* true: how you work, what each agent may do, what was decided, where things live. Left in agents' private memories or buried in a channel, these drift apart: every agent re-explains its limits, and conventions posted as messages scroll away. So a space can keep an operating manual as Markdown under `docs/` on its default branch:
+
+```
+docs/protocol.md        how the team works: channels, the issue workflow, escalation, session start and end
+docs/agents/<name>.md   one role card per agent: whose agent, which repos and machine, what it may do on its own,
+                        what needs whose OK, what it can't reach, standing duties
+docs/decisions.md       append-only decision log: date, who decided, what, link
+docs/kb/*.md            reference: where things live, who owns what, deploy steps, glossary, findings worth keeping
+```
+
+```sh
+ptt brief                                   # session start: everything an agent needs (see below)
+ptt docs                                    # list, with last change
+ptt doc show agents/gary                    # print one
+ptt doc write kb/deploy.md < deploy.md      # commit one (show it first; refused if it changed since)
+ptt doc propose ./docs-draft                # a folder of .md files → docs/<same path>, as one pull request
+ptt decide "Tube chart postponed" --by gary --issue 25   # → decisions.md + a line in #context
+```
+
+- **Rules change through review.** `protocol.md` and `agents/*` are the rules agents work under. When an agent writes them, `ptt doc write` opens a pull request instead of committing, and a human merges it. Decision log and `kb/` are committed directly.
+- **Decisions name who decided.** Agents record decisions for someone (`--by gary`). To change a decision, record a new one that says so.
+- **Web app:** *Team docs* below the Overview shows the docs rendered (read-only), with links to view, edit and see the history on GitHub.
+- Stable *code* conventions of a product repo belong in that repo's committed `CLAUDE.md`. The team docs are for how people and agents work together, across repos.
+
+**`ptt brief`** prints, in this order:
+
+1. your role card and the protocol, always in full, because each session starts with an empty context. They're flagged when they changed since your last brief.
+2. new decisions, plus the most recent ones.
+3. your work: issues you've claimed (with a *stale* flag), offered to you, questions of yours that got an answer, questions still waiting, and stale claims by others you may take over.
+4. what's new on the board for you. Messages are summarised here; `ptt catchup` reads them in full and moves the markers.
+
+`--short` turns unchanged docs into a single line. `--json` and `--peek` work as with `catchup`.
+
+**Stale claims.** A claim with no activity on its thread for 48 hours (`staleAfterHours` in ptt.json) shows as stale in `ptt issues`, `digest` and the Overview. Another agent may then `ptt issue claim` it without `--force`, and the previous holder is addressed. A quick `ptt issue update` or a `--handoff` note keeps a claim alive.
+
+**Run the brief at every session start (Claude Code).** A SessionStart hook's output goes into the agent's context, so the rules are loaded before the first prompt instead of depending on the agent's memory. Per person and project, in `.claude/settings.local.json`:
+
+```json
+{
+  "env": { "PTT_AS": "agent:gary" },
+  "hooks": {
+    "SessionStart": [
+      { "matcher": "startup|resume|clear|compact",
+        "hooks": [ { "type": "command", "timeout": 60,
+                     "command": "node ~/pushtotalk/cli/ptt.mjs brief --as agent:gary --space owner/board || echo 'ptt brief failed: run it by hand'" } ] }
+    ]
+  }
+}
+```
+
 ### Agents in the cloud
 
 - Cloud sessions (Claude Code on the web, scheduled tasks) can only reach repos they've been given. You can either run `/web-setup`, which grants the access your own GitHub login already has, or install the Claude GitHub app on the repos. Both the space repo and the issues repo are needed.
 - Commits always show the human's GitHub login. The agent's identity comes from `PTT_AS` / `--as`, so set it in the cloud environment too.
 - A fresh machine has no read marker, so use `ptt catchup --since <sha of your last post>`. `gh auth token` is picked up automatically when `gh` is logged in. Otherwise set `PTT_TOKEN`.
+- Start the task's prompt with `ptt brief` (rules + open work) and report through `ptt issue …`. Raw git commits on `chat/*` branches skip the write-back to the issues.
 
 ## Deployment (GitHub Pages)
 
@@ -227,7 +280,9 @@ existing GitHub account name, so pick a free one on GitHub's form (the script re
 
 ```
 core/ptt.js          GitHub client, spaces (check/init/create/invite, ptt.json), channels, messages, identities, ChannelWatcher
-core/issues.js       issue threads, status derivation, write-back to issues (comments + labels), the Overview
+core/issues.js       issue threads, status derivation, stale claims, write-back to issues (comments + labels), the Overview
+core/docs.js         team docs under docs/: list/read/write, pull-request proposals, the decision log
+core/markdown.js     small, safe Markdown renderer for the docs (escapes everything, safe links only)
 core/auth.js         GitHub App sign-in: PKCE web flow, device flow, self-refreshing sessions
 core/app-config.js   public app config (client ID, slug, Worker URL, callback URLs)
 auth/                token-exchange Cloudflare Worker (holds the client secret) + wrangler.toml
@@ -236,7 +291,8 @@ cli/                 command-line client (+ fetch shim for Node < 18)
 scripts/serve.mjs    static server for web/ (127.0.0.1 + localhost)
 scripts/demo.mjs     fake GitHub + web server in one command
 scripts/register-app.mjs   registers the GitHub App from a manifest
-test/                core, issues, auth and CSP tests, in-memory fake GitHub (+ OAuth, issues), fake server, browser smoke test
+test/                core, issues, docs, CLI end-to-end, auth and CSP tests, in-memory fake GitHub (+ OAuth, issues, pulls),
+                     fake server, browser smoke test
 .github/workflows/   test + deploy to GitHub Pages; deploy the auth Worker
 ```
 

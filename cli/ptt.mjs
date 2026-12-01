@@ -12,7 +12,12 @@ import {
 } from '../core/ptt.js';
 import {
   parseIssueRef, issueThreads, currentClaim, fetchIssues, fetchIssue, fetchIssueComments, writeBack, overview, SECTIONS,
+  isStale, staleHoursOf, myWork,
 } from '../core/issues.js';
+import {
+  docPath, roleCardPath, isProtectedDoc, listDocs, readDoc, writeDoc, proposeDocs, lastChange, appendDecision,
+  decisionLines, PROTOCOL, DECISIONS,
+} from '../core/docs.js';
 import { GITHUB_APP } from '../core/app-config.js';
 import { createTokenAuth, startDeviceFlow, pollDeviceFlow, refreshDeviceToken } from '../core/auth.js';
 
@@ -56,7 +61,8 @@ ${bold('Chat')}
                                       --peek doesn't move it.
 
 ${bold('Issues')} (the space's issues repo is the source of truth: \`ptt space set issues owner/repo\`)
-  ptt issue claim <n> [note]              Claim an issue (refused if another agent has it; --force)
+  ptt issue claim <n> [note]              Claim an issue (refused if another agent has it, unless their claim is stale:
+                                          no activity for 48h, ptt.json staleAfterHours; --force)
   ptt issue update <n> <text> [--status in-progress|blocked|review] [--pr 23]
   ptt issue ask <n> <person> <question>   Needs a human: label "needs: <person>" + @mention on GitHub
   ptt issue done <n> [note] [--pr 23]     Done (the PR with "Closes #n" closes the issue)
@@ -67,6 +73,20 @@ ${bold('Issues')} (the space's issues repo is the source of truth: \`ptt space s
   ptt issues [--mine] [--json]            One line per issue: status, who, PR, needs
   ptt digest [--json]                     For humans: what needs you, what's in progress, ready, done
   Each status change posts in #tasks and mirrors to the issue (comment + "status: …" labels); --board-only skips that.
+
+${bold('Team docs')} (docs/ in the space repo: what stays true, while channels carry what happens)
+  ptt brief [--short] [--json] [--peek]   Session start, for agents: your role card + protocol (in full; flagged when
+                                          changed), new decisions, your claimed/offered/answered issues, stale claims,
+                                          what's new for you. Run it from a SessionStart hook (README → "Team docs").
+                                          --short: unchanged docs as one line (re-check within a session)
+  ptt docs                                List docs/protocol.md, docs/agents/*.md, docs/decisions.md, docs/kb/*.md
+  ptt doc show <path>                     Print a doc (e.g. protocol, agents/gary, kb/deploy)
+  ptt doc write <path> [--message "…"] < file
+                                          Commit a doc (read it with show first; refused if it changed since).
+                                          protocol.md and agents/* from an agent become a pull request (--propose: always)
+  ptt doc propose <folder> [--title "…"]  Propose a folder of .md files as docs/<same path> in one pull request
+  ptt decide "<text>" --by <person> [--issue 25]
+                                          Append to docs/decisions.md and post it in #context
 
 ${bold('Space settings')} (ptt.json in the space repo)
   ptt space set issues owner/repo         Default repo for issue numbers
@@ -94,7 +114,7 @@ function parseArgs(argv) {
     else if (a.startsWith('--')) {
       const key = a.slice(2);
       const next = argv[i + 1];
-      if (['init', 'help', 'public', 'json', 'mine', 'peek', 'save', 'force', 'handoff', 'board-only', 'github', 'all'].includes(key)) args[key] = true;
+      if (['init', 'help', 'public', 'json', 'mine', 'peek', 'save', 'force', 'handoff', 'board-only', 'github', 'all', 'propose', 'short'].includes(key)) args[key] = true;
       else { args[key] = next; i++; }
     } else args._.push(a);
   }
@@ -234,7 +254,8 @@ function saveMarkers(space, who, markers) {
   saveConfig(cur);
 }
 
-async function catchup(cfg, args, channelArgs) {
+/** What's new per channel since the identity's markers: { out: [{ ch, fresh, byId }], channels, nextMarkers, … }. */
+async function collectNew(cfg, args, channelArgs) {
   const gh = api(cfg);
   const space = currentSpace(cfg, args);
   const name = spaceName(space);
@@ -294,7 +315,11 @@ async function catchup(cfg, args, channelArgs) {
     const last = messages[messages.length - 1];
     if (last) nextMarkers[ch] = { sha: last.sha, date: last.date };
   }
+  return { gh, space, name, me, config, channels, out, nextMarkers, loaded };
+}
 
+async function catchup(cfg, args, channelArgs) {
+  const { name, me, channels, out, nextMarkers } = await collectNew(cfg, args, channelArgs);
   if (args.json) {
     console.log(JSON.stringify(out.flatMap(({ fresh, byId }) => fresh.map((m) => toJson(m, me, byId))), null, 2));
   } else {
@@ -384,6 +409,7 @@ function printItem(it) {
   const who = it.claimedBy || (it.status ? it.statusBy : null);
   const parts = [
     bold(id.padEnd(5)), st, who ? magenta(who) : null, it.needs.length ? yellow(`needs ${it.needs.join(', ')}`) : null,
+    it.stale ? red(`stale (${ago(it.lastAt)})`) : null,
     it.pr ? dim(`PR #${it.pr}${it.prState ? ` ${it.prState}` : ''}`) : null, it.offeredTo.length && !who ? dim(`for ${it.offeredTo.join(', ')}`) : null,
   ].filter(Boolean);
   console.log(`${it.forYou ? yellow('● ') : '  '}${parts.join('  ')}  ${it.title}${it.lastAt ? dim(` · ${ago(it.lastAt)}`) : ''}`);
@@ -394,7 +420,7 @@ async function issuesCmd(cfg, args, { digest }) {
   if (!ctx.issuesRepo) console.error(yellow('No issues repo set for this space (ptt space set issues owner/repo): showing board tasks only.'));
   if (ctx.issuesError) console.error(yellow(`Can't read issues of ${ctx.issuesRepo} (${ctx.issuesError.message}); showing the board status only.`));
   const me = ctx.who;
-  const ov = overview(ctx.threads, ctx.issues, me, { people: ctx.people, issuesRepo: ctx.issuesRepo });
+  const ov = overview(ctx.threads, ctx.issues, me, { people: ctx.people, issuesRepo: ctx.issuesRepo, staleHours: staleHoursOf(ctx.config) });
   if (args.json) {
     const strip = (it) => ({ ...it, last: it.last ? { sha: it.last.sha, author: it.last.author, date: it.last.date, text: messageMeta(it.last).text } : null });
     return console.log(JSON.stringify(Object.fromEntries(Object.entries(ov).map(([k, v]) => [k, v.map(strip)])), null, 2));
@@ -463,8 +489,15 @@ async function issueCmd(cfg, args, verb, rest) {
   let text = words.join(' ').trim();
   if (verb === 'claim') {
     const holder = currentClaim(thread);
-    if (holder && holder.toLowerCase() !== who.identity.toLowerCase() && !args.force) {
-      throw new Error(`${ref.repo}#${ref.number} is claimed by ${holder} (${ago(thread.statusAt)}). Coordinate on the board, or --force.`);
+    if (holder && holder.toLowerCase() !== who.identity.toLowerCase()) {
+      const hours = staleHoursOf(ctx.config);
+      if (isStale(thread, { hours })) {
+        // the holder's session ended without a word: take over, and tell them
+        to = [...new Set([...to, holder])];
+        text = [`taking over from ${holder} (no activity for ${ago(thread.last.date).replace(' ago', '')})`, text].filter(Boolean).join('. ');
+      } else if (!args.force) {
+        throw new Error(`${ref.repo}#${ref.number} is claimed by ${holder} (last activity ${ago(thread.last.date)}; stale after ${hours}h). Coordinate on the board, or --force.`);
+      }
     }
     status = 'claimed';
   } else if (verb === 'update') {
@@ -510,12 +543,246 @@ async function issueCmd(cfg, args, verb, rest) {
   }
   if (args.json) return console.log(JSON.stringify(out));
   console.log(dim(`board: ${res.sha.slice(0, 7)} → #${ctx.channel} (${STATUS_TEXT[status] || status} · ${ref.repo}#${ref.number})`));
+  const handedOff = thread && thread.messages.some((m) => /^(\[[^\]]+\]\s*)?Handoff:/i.test(messageMeta(m).text));
+  if ((verb === 'offer' || (verb === 'done' && thread && thread.messages.length > 3)) && !handedOff) {
+    console.log(yellow(`Hint: no handoff note on this thread yet. If someone continues from here: ptt issue note ${ref.number} "done: … / where: … / next: …" --handoff`));
+  }
   if (out.github) {
     const lab = [...out.github.added.map((l) => `+${l}`), ...out.github.removed.map((l) => `−${l}`)].join(' ');
     console.log(dim(`issue: comment ${out.github.comment || ''}${lab ? ` · labels ${lab}` : ''}`));
   } else if (out.githubError) {
     console.error(red(`The board is updated, but writing to ${ref.repo}#${ref.number} failed: ${out.githubError}`));
     process.exitCode = 1;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Team docs (docs/ in the space repo) and the session brief
+// ---------------------------------------------------------------------------
+
+const short = (p) => p.replace(/^docs\//, '');
+
+/** Per identity: which doc versions it has seen (brief) and read (doc show, the base for doc write). */
+function docMarkers(cfg, space, who) {
+  return ((((cfg.docs || {})[space]) || {})[who]) || { seen: {}, read: {}, decisions: null, at: null };
+}
+function saveDocMarkers(space, who, update) {
+  const cur = loadConfig();
+  cur.docs = cur.docs || {};
+  cur.docs[space] = cur.docs[space] || {};
+  const prev = cur.docs[space][who] || { seen: {}, read: {}, decisions: null, at: null };
+  cur.docs[space][who] = update(JSON.parse(JSON.stringify(prev)));
+  saveConfig(cur);
+}
+
+function readStdin() {
+  if (process.stdin.isTTY) throw new Error('Pipe the new text in, e.g. `ptt doc write kb/deploy.md < deploy.md`.');
+  return fs.readFileSync(0, 'utf8');
+}
+
+function walkMarkdown(dir, base = dir) {
+  const out = [];
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, e.name);
+    if (e.isDirectory()) out.push(...walkMarkdown(full, base));
+    else if (/\.md$/i.test(e.name)) out.push({ path: docPath(path.relative(base, full).split(path.sep).join('/')), text: fs.readFileSync(full, 'utf8') });
+  }
+  return out;
+}
+
+async function docsCmd(cfg, args) {
+  const gh = api(cfg);
+  const space = currentSpace(cfg, args);
+  const docs = await listDocs(gh, space);
+  if (args.json) return console.log(JSON.stringify(docs, null, 2));
+  if (!docs.length) return console.log(dim(`No docs in ${spaceName(space)} yet. Start with: ptt doc propose <folder> (see README → "Team docs").`));
+  for (const d of docs) {
+    let change = null;
+    try { change = await lastChange(gh, space, d.path); } catch (_) { /* listing still useful */ }
+    console.log(`${bold(short(d.path).padEnd(28))} ${change ? dim(`${fmtTime(change.date)} ${change.author} · ${change.message.slice(0, 60)}`) : ''}`);
+  }
+}
+
+async function docCmd(cfg, args, verb, rest) {
+  const gh = api(cfg);
+  const space = currentSpace(cfg, args);
+  const name = spaceName(space);
+  const who = await identity(cfg, gh, args);
+  if (verb === 'show') {
+    if (!rest[0]) throw new Error('Usage: ptt doc show <path>   (e.g. protocol, agents/gary, kb/deploy)');
+    const doc = await readDoc(gh, space, rest[0]);
+    if (!doc) throw new Error(`${docPath(rest[0])} doesn't exist in ${name}. List: ptt docs`);
+    saveDocMarkers(name, who.identity, (m) => ({ ...m, read: { ...m.read, [doc.path]: doc.sha }, seen: { ...m.seen, [doc.path]: doc.sha } }));
+    if (args.json) return console.log(JSON.stringify(doc));
+    return process.stdout.write(doc.text.endsWith('\n') ? doc.text : `${doc.text}\n`);
+  }
+  if (verb === 'write') {
+    if (!rest[0]) throw new Error('Usage: ptt doc write <path> [--message "…"] [--propose] < file');
+    const p = docPath(rest[0]);
+    const text = readStdin();
+    const message = `docs: ${args.message || `update ${short(p)}`} [${who.identity}]`;
+    if (args.propose || (isProtectedDoc(p) && isAgent(who))) {
+      if (!args.propose) console.log(yellow(`${short(p)} holds the rules agents work under, so it goes in as a pull request for a human to merge.`));
+      const pr = await proposeDocs(gh, space, [{ path: p, text }], {
+        title: `docs: ${args.message || short(p)} (${who.identity})`, message,
+        body: `Proposed by ${who.identity} via pushtotalk.${args.message ? `\n\n${args.message}` : ''}`,
+        branch: `ptt-docs/${who.identity.replace(/[^A-Za-z0-9._-]+/g, '-')}-${Date.now().toString(36)}`,
+      });
+      return console.log(`Proposed ${short(p)} as PR #${pr.number}: ${pr.url}`);
+    }
+    const cur = await readDoc(gh, space, p);
+    const base = docMarkers(cfg, name, who.identity).read[p];
+    if (cur && !args.force && base !== cur.sha) {
+      throw new Error(base
+        ? `${short(p)} changed since you read it. Run \`ptt doc show ${short(p)}\`, merge your change into it, and write again.`
+        : `${short(p)} exists. Read it first (\`ptt doc show ${short(p)}\`) so you don't overwrite someone else's text, then write.`);
+    }
+    const res = await writeDoc(gh, space, p, text, { sha: cur ? cur.sha : null, message });
+    saveDocMarkers(name, who.identity, (m) => ({ ...m, read: { ...m.read, [p]: res.sha }, seen: { ...m.seen, [p]: res.sha } }));
+    return console.log(`${cur ? 'Updated' : 'Created'} ${short(p)} ${dim(`(${(res.commit || '').slice(0, 7)})`)}`);
+  }
+  if (verb === 'propose') {
+    const dir = rest[0];
+    if (!dir || !fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Error('Usage: ptt doc propose <folder> [--title "…"]   (its .md files become docs/<same path>)');
+    const files = walkMarkdown(dir);
+    if (!files.length) throw new Error(`No .md files in ${dir}.`);
+    const title = args.title || `docs: ${files.map((f) => short(f.path)).join(', ').slice(0, 80)} (${who.identity})`;
+    const pr = await proposeDocs(gh, space, files, {
+      title, message: `${title} [${who.identity}]`,
+      body: `${args.message ? `${args.message}\n\n` : ''}Files:\n${files.map((f) => `- ${f.path}`).join('\n')}\n\nProposed by ${who.identity} via pushtotalk.`,
+      branch: `ptt-docs/${who.identity.replace(/[^A-Za-z0-9._-]+/g, '-')}-${Date.now().toString(36)}`,
+    });
+    return console.log(`Proposed ${files.length} doc${files.length === 1 ? '' : 's'} as PR #${pr.number}: ${pr.url}`);
+  }
+  throw new Error('Usage: ptt doc show|write|propose …  (see ptt help)');
+}
+
+async function decideCmd(cfg, args, words) {
+  const text = words.join(' ').trim();
+  if (!text) throw new Error('Usage: ptt decide "<what was decided>" --by <person> [--issue 25]');
+  const gh = api(cfg);
+  const space = currentSpace(cfg, args);
+  const who = await identity(cfg, gh, args);
+  const { config } = await readSpaceConfig(gh, space);
+  if (!args.by && isAgent(who)) throw new Error('Who decided? Agents record decisions for someone: --by gary (or --by agent:x for an agent convention).');
+  const by = args.by ? validateIdentity(args.by) : nameOfPeople(config, who.login);
+  const channel = config.decisionsChannel || 'context';
+  guardAudience(config, channel, who);
+  const issue = args.issue ? String(args.issue).replace(/^#/, '') : null;
+  const board = await sendMessage(gh, space, {
+    me: who.login, channel, from: who.as,
+    text: withPrefix(who, `Decision (${by}): ${text}${issue ? ` (#${issue})` : ''} → docs/decisions.md`),
+  });
+  const link = `https://github.com/${space.owner}/${space.repo}/commit/${board.sha}`;
+  const date = new Date().toISOString().slice(0, 10);
+  const res = await appendDecision(gh, space, { text, by, date, issue, link, recordedBy: who.identity });
+  console.log(`Recorded in docs/decisions.md ${dim(`(${(res.commit || '').slice(0, 7)})`)} and posted in #${channel} ${dim(board.sha.slice(0, 7))}`);
+  console.log(dim(res.line));
+}
+
+const nameOfPeople = (config, login) => {
+  const hit = Object.entries((config && config.people) || {}).find(([, l]) => String(l).toLowerCase() === login.toLowerCase());
+  return hit ? hit[0] : login;
+};
+
+/**
+ * The one thing to run at session start (a Claude Code SessionStart hook prints it into the agent's context):
+ * role card + protocol (always in full, flagged when changed), new decisions, my work, what's new on the board.
+ * Moves only its own doc markers; `ptt catchup` still reads the messages in full.
+ */
+async function briefCmd(cfg, args) {
+  const { gh, space, name, me, config, channels, out } = await collectNew(cfg, { ...args, save: false }, []);
+  const marks = docMarkers(cfg, name, me.identity);
+  const docs = await listDocs(gh, space).catch(() => []);
+  const bySha = new Map(docs.map((d) => [d.path, d.sha]));
+  const fresh = (p) => bySha.has(p) && marks.seen[p] !== bySha.get(p);
+  const lines = [];
+  const say = (s = '') => lines.push(s);
+  const card = roleCardPath(me.identity);
+
+  say(`# pushtotalk brief · ${name} · you are ${me.identity}${me.identity !== me.login ? ` (GitHub login ${me.login})` : ''} · ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC`);
+  if (marks.at) say(`Last brief: ${ago(marks.at)}.`);
+  const seenNow = {};
+  // Role card and protocol always in full: every session (and every /clear or compaction) starts with an empty
+  // context. --short skips unchanged ones, for a re-check within a session.
+  const fullDoc = async (p, title) => {
+    if (!bySha.has(p)) return false;
+    const changed = fresh(p) && !!marks.seen[p];
+    if (args.short && !fresh(p)) { say(`\n## ${title} (${p}): unchanged since your last brief · ptt doc show ${short(p)}`); return true; }
+    const doc = await readDoc(gh, space, p);
+    seenNow[p] = doc.sha;
+    say(`\n## ${title} (${p})${changed ? ': CHANGED since your last brief, read it carefully' : ''}\n`);
+    say(doc.text.trim());
+    return true;
+  };
+  if (card) {
+    if (!(await fullDoc(card, 'Your role card'))) say(`\n## Your role card: missing. Write ${card} (whose agent you are, repos, what you may do alone, what needs whose OK, what you can't reach) and propose it: ptt doc write ${short(card)} < card.md`);
+  }
+  if (!(await fullDoc(PROTOCOL, 'Protocol')) && !docs.length) say('\n## Team docs: none yet in this space (docs/protocol.md, docs/agents/<you>.md, docs/decisions.md, docs/kb/). See README → "Team docs".');
+
+  // decisions: entries appended since the last brief
+  let decisionCount = marks.decisions;
+  if (bySha.has(DECISIONS)) {
+    const doc = await readDoc(gh, space, DECISIONS);
+    const all = decisionLines(doc.text);
+    const known = marks.decisions !== null && marks.decisions <= all.length;
+    const added = known ? all.slice(marks.decisions) : [];
+    const recent = known ? all.slice(Math.max(0, marks.decisions - 5), marks.decisions) : all.slice(-10);
+    say(`\n## Decisions (${DECISIONS}, ${all.length} in all): ${added.length ? `${added.length} NEW since your last brief` : known ? 'nothing new' : 'the most recent'}`);
+    for (const l of added) say(l);
+    if (!args.short && recent.length) { if (added.length) say('Earlier:'); for (const l of recent) say(l); }
+    decisionCount = all.length;
+    seenNow[DECISIONS] = doc.sha;
+  }
+  const others = docs.filter((d) => ![PROTOCOL, DECISIONS, card].includes(d.path));
+  if (others.length) {
+    const changed = others.filter((d) => fresh(d.path));
+    say(`\n## Other docs: ${others.map((d) => `${short(d.path)}${changed.includes(d) ? ' (new/changed)' : ''}`).join(', ')}`);
+    say('Read with: ptt doc show <path>');
+  }
+
+  // my work
+  const tasksCh = config.tasksChannel || 'tasks';
+  try {
+    const { messages } = await new ChannelWatcher(gh, space, tasksCh).poll();
+    learnNames(messages, config);
+    const people = config.people || {};
+    const threads = issueThreads(messages, { defaultRepo: config.issues || null, people });
+    let issues = null;
+    if (config.issues) { try { issues = await fetchIssues(gh, config.issues); } catch (_) { /* board status only */ } }
+    const w = myWork(threads, issues, me, { people, issuesRepo: config.issues || null, staleHours: staleHoursOf(config) });
+    const fmt = (it, extra = '') => `- ${it.number ? `#${it.number}` : 'task'} ${it.title}${it.status ? ` [${STATUS_TEXT[it.status] || it.status}]` : ''}${extra}${it.lastAt ? ` · last activity ${ago(it.lastAt)}` : ''}`;
+    say('\n## Your work');
+    const block = (label, list, extra) => { if (list.length) { say(`${label}:`); for (const it of list) say(fmt(it, extra ? extra(it) : '')); } };
+    block('Claimed by you', w.claimed, (it) => (it.stale ? ' · STALE: post an update, a handoff note, or `ptt issue offer`' : ''));
+    block('Offered to you', w.offered);
+    block('Your questions that got an answer', w.answered, (it) => ` · answered by ${it.answeredBy}`);
+    block('Still waiting for a human', w.waiting, (it) => ` · needs ${it.needs.join(', ')}`);
+    block('Stale claims by others (you may take them over with ptt issue claim)', w.staleOthers, (it) => ` · ${it.claimedBy}`);
+    if (!w.claimed.length && !w.offered.length && !w.answered.length && !w.waiting.length && !w.staleOthers.length) say('Nothing claimed by, offered to or waiting on you. Open issues: ptt issues');
+  } catch (e) {
+    say(`\n## Your work: couldn't read #${tasksCh} (${e.message})`);
+  }
+
+  // what's new
+  say(`\n## New on the board since your last catchup (${channels.map((c) => `#${c}`).join(', ')})`);
+  let any = false;
+  for (const { ch, fresh: list, byId } of out) {
+    if (!list.length) continue;
+    any = true;
+    const forMe = list.filter((m) => isAddressedTo(m, me, byId));
+    say(`#${ch}: ${list.length} new${forMe.length ? `, ${forMe.length} for you:` : ''}`);
+    for (const m of forMe) say(`  ${m.sha.slice(0, 7)} ${sender(m)}: ${metaOf(m).text.replace(/\s+/g, ' ').slice(0, 300)}`);
+  }
+  if (!any) say('Nothing new.');
+  say(`\nNext: \`ptt catchup\` reads the new messages in full (and moves your markers). Work: \`ptt issue claim|update|ask|done|note <n>\`. Decisions: \`ptt decide "…" --by <person>\`.`);
+
+  if (args.json) console.log(JSON.stringify({ space: name, identity: me.identity, text: lines.join('\n') }));
+  else console.log(lines.join('\n'));
+  if (!args.peek) {
+    saveDocMarkers(name, me.identity, (m) => ({
+      ...m, seen: { ...m.seen, ...seenNow }, decisions: decisionCount, at: new Date().toISOString(),
+    }));
   }
 }
 
@@ -718,6 +985,14 @@ async function main() {
     }
     case 'catchup':
       return catchup(cfg, args, [sub, ...rest].filter(Boolean));
+    case 'brief':
+      return briefCmd(cfg, args);
+    case 'docs':
+      return docsCmd(cfg, args);
+    case 'doc':
+      return docCmd(cfg, args, sub, rest);
+    case 'decide':
+      return decideCmd(cfg, args, [sub, ...rest].filter(Boolean));
     default:
       throw new Error(`Unknown command "${cmd}". Run \`ptt help\`.`);
   }

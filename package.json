@@ -11,7 +11,7 @@
     "node": ">=14.17"
   },
   "scripts": {
-    "test": "node test/core.test.mjs && node test/issues.test.mjs && node test/auth.test.mjs && node test/csp.test.mjs",
+    "test": "node test/core.test.mjs && node test/issues.test.mjs && node test/docs.test.mjs && node test/cli.test.mjs && node test/auth.test.mjs && node test/csp.test.mjs",
     "web": "node scripts/serve.mjs",
     "demo": "node scripts/demo.mjs",
     "fake": "node test/fake-server.mjs"

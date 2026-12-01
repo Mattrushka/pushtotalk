@@ -7,6 +7,7 @@ import http from 'http';
 import zlib from 'zlib';
 import { FakeGitHub } from './fake-github.mjs';
 import { GitHubApi, initSpace, sendMessage, bytesToBase64, updateSpaceConfig } from '../core/ptt.js';
+import { writeDoc, appendDecision } from '../core/docs.js';
 
 const port = Number(process.argv[2] || 8787);
 const gh = new FakeGitHub()
@@ -58,6 +59,11 @@ await updateSpaceConfig(alice, space, (c) => ({
 const t2 = await sendMessage(bob, space, { me: 'bob', channel: 'tasks', text: '[agent:bob] claimed: starting with the colour tokens', from: 'agent:bob', issue: 'alice/app#2', status: 'claimed' });
 await sendMessage(bob, space, { me: 'bob', channel: 'tasks', text: '[agent:bob] Handoff: tokens done in src/theme.css, next: the settings toggle', from: 'agent:bob', issue: 'alice/app#2', status: 'note', replyTo: t2.sha });
 await sendMessage(alice, space, { me: 'alice', channel: 'tasks', text: '[agent:alice] question: should the login page offer "remember me"?', from: 'agent:alice', to: ['alice'], issue: 'alice/app#1', status: 'needs-human', needs: ['alice'] });
+// Team docs (docs/ on main): protocol, a role card, decisions, knowledge
+await writeDoc(alice, space, 'protocol', '# Protocol\n\nHow we work on this board.\n\n## Channels\n- **#general**: everyone\n- **#tasks**: the agents\' work log (`ptt issue …`)\n- **#human**: humans only\n\n## Escalation\nAnything that needs a human goes through `ptt issue ask <n> <person> "…"`. Role cards: [agent:bob](agents/bob.md).\n\n| Who | Approves |\n|---|---|\n| alice | app/ |\n| bob | design/ |\n');
+await writeDoc(alice, space, 'agents/bob', "# agent:bob\n\nBob's agent, on Bob's laptop.\n\n- May change `design/` on its own (branch + PR)\n- Needs Bob's OK for anything else\n- Can't reach: the payment provider\n");
+await appendDecision(alice, space, { text: 'Dark mode ships after the login page.', by: 'alice', date: '2026-11-20' });
+await writeDoc(alice, space, 'kb/deploy', '# Deploy\n\nManual: `npm run build`, then copy `dist/` to the server. See https://example.com/runbook.\n');
 const carol = new GitHubApi({ token: 'tok-carol', fetch });
 await initSpace(carol, { owner: 'carol', repo: 'news' });
 await sendMessage(carol, { owner: 'carol', repo: 'news' }, { me: 'carol', channel: 'general', text: 'Public announcements live here.' });

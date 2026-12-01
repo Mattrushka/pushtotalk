@@ -23,7 +23,7 @@ export class FakeGitHub {
     const [owner, name] = fullName.split('/');
     this.repos.set(fullName.toLowerCase(), {
       owner, name, private: priv, default_branch: 'main', topics: [...topics],
-      writers: new Set([owner, ...writers]), objects: new Map(), refs: new Map(), issues: new Map(), labels: new Map(),
+      writers: new Set([owner, ...writers]), objects: new Map(), refs: new Map(), issues: new Map(), labels: new Map(), pulls: [],
     });
     return this;
   }
@@ -267,10 +267,28 @@ export class FakeGitHub {
         entries.set(path, this.putBlob(repo, body.content));
         const commit = this.putCommit(repo, { message: body.message, tree: this.putTree(repo, entries), parents: parent ? [parent] : [], login });
         repo.refs.set(ref, commit);
-        return json(201, { commit: { sha: commit } });
+        return json(201, { content: { path, sha: entries.get(path) }, commit: { sha: commit } });
       }
     }
 
+    if (method === 'POST' && rest === '/pulls') {
+      if (!repo.refs.has(`refs/heads/${body.head}`)) return json(422, { message: 'Validation Failed: head' });
+      const number = Math.max(0, ...repo.issues.keys(), ...repo.pulls.map((x) => x.number)) + 1;
+      const pr = { number, title: body.title, head: body.head, base: body.base, body: body.body, html_url: `https://github.com/${repo.owner}/${repo.name}/pull/${number}` };
+      repo.pulls.push(pr);
+      return json(201, pr);
+    }
+    if (method === 'GET' && (mm = /^\/git\/trees\/(.+)$/.exec(rest))) {
+      if (empty) return json(409, { message: 'Git Repository is empty.' });
+      const ref = mm[1] === 'HEAD' ? repo.default_branch : mm[1];
+      const commitSha = repo.refs.get(`refs/heads/${ref}`) || (repo.objects.has(ref) ? ref : null);
+      if (!commitSha) return notFound();
+      const tree = repo.objects.get(repo.objects.get(commitSha).tree);
+      return json(200, {
+        sha: repo.objects.get(commitSha).tree, truncated: false,
+        tree: [...tree.entries].map(([path, sha]) => ({ path, type: 'blob', mode: '100644', sha, size: Buffer.from(repo.objects.get(sha).content, 'base64').length })),
+      });
+    }
     if (empty && rest.startsWith('/git/') && method === 'GET' && !rest.startsWith('/git/blobs')) {
       return json(409, { message: 'Git Repository is empty.' });
     }
@@ -322,8 +340,13 @@ export class FakeGitHub {
     if (method === 'GET' && rest === '/commits') {
       const perPage = Number(q.get('per_page') || 30);
       const page = Number(q.get('page') || 1);
-      const all = [];
-      for (let cur = q.get('sha'); cur; cur = repo.objects.get(cur).parents[0]) all.push(cur);
+      let all = [];
+      const start = q.get('sha') ? (repo.refs.get(`refs/heads/${q.get('sha')}`) || q.get('sha')) : repo.refs.get(`refs/heads/${repo.default_branch}`);
+      for (let cur = start; cur; cur = repo.objects.get(cur).parents[0]) all.push(cur);
+      if (q.get('path')) {
+        const blobAt = (sha) => (sha ? repo.objects.get(repo.objects.get(sha).tree).entries.get(q.get('path')) : undefined);
+        all = all.filter((sha) => blobAt(sha) !== blobAt(repo.objects.get(sha).parents[0]));
+      }
       return json(200, all.slice((page - 1) * perPage, page * perPage).map((sha) => {
         const c = repo.objects.get(sha);
         return {

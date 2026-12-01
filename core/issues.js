@@ -93,7 +93,7 @@ const senderOf = (m) => messageMeta(m).from || m.author;
  * Groups board messages into threads: one per issue (Ptt-Issue, the issue named in the text, or inherited from
  * the message replied to), plus one per board-only task (a root post addressed to someone or with a status).
  * Each thread: { key, kind: 'issue'|'task', repo, number, title, messages, status, statusBy, statusAt,
- *                claimedBy, needs, offeredTo, pr, last }
+ *                claimedBy, needs, offeredTo, pr, last, askedBy, askedAt, answeredBy }
  */
 export function issueThreads(messages, { defaultRepo = null, people = {} } = {}) {
   const sorted = messages.slice().sort(compareMessages);
@@ -118,12 +118,15 @@ export function issueThreads(messages, { defaultRepo = null, people = {} } = {})
         key, kind: issue ? 'issue' : 'task', repo: issue ? issue[0] : null, number: issue ? Number(issue[1]) : null,
         title: issue ? null : meta.text.split('\n')[0].replace(/^for:\s*[^.\n]+\.\s*/i, '').slice(0, 120),
         messages: [], status: null, statusBy: null, statusAt: null, claimedBy: null, needs: [], offeredTo: [], pr: null, last: null,
+        askedBy: null, askedAt: null, answeredBy: null,
       });
     }
     const th = threads.get(key);
     th.messages.push(m);
     th.last = m;
 
+    // a question is answered by the next message in the thread from someone else
+    if (th.askedBy && !th.answeredBy && m.date > th.askedAt && lower(senderOf(m)) !== lower(th.askedBy)) th.answeredBy = senderOf(m);
     let status = m.status || inferred.status;
     const needs = (m.needs && m.needs.length ? m.needs : inferred.needs).map(lower);
     if (status === 'note') status = null;
@@ -133,6 +136,7 @@ export function issueThreads(messages, { defaultRepo = null, people = {} } = {})
       th.statusBy = senderOf(m);
       th.statusAt = m.date;
       th.needs = status === 'needs-human' ? needs : [];
+      if (status === 'needs-human') { th.askedBy = senderOf(m); th.askedAt = m.date; th.answeredBy = null; }
       if (status === 'claimed' || status === 'in-progress') th.claimedBy = senderOf(m);
       if (status === 'open' && meta.to.length) th.offeredTo = meta.to;
     }
@@ -146,6 +150,22 @@ export function issueThreads(messages, { defaultRepo = null, people = {} } = {})
 export function currentClaim(thread) {
   if (!thread || !thread.claimedBy) return null;
   return ['done', 'open'].includes(thread.status) ? null : thread.claimedBy;
+}
+
+/** Hours without board activity after which a claim counts as stale (ptt.json staleAfterHours). */
+export const STALE_HOURS = 48;
+export const staleHoursOf = (config) => {
+  const n = Number((config || {}).staleAfterHours);
+  return n > 0 ? n : STALE_HOURS;
+};
+
+/**
+ * A claim whose agent has gone quiet: claimed/in progress, and nothing on the thread for `hours`. Sessions end
+ * without saying so; a stale claim may be taken over (the previous holder is addressed).
+ */
+export function isStale(thread, { now = Date.now(), hours = STALE_HOURS } = {}) {
+  if (!currentClaim(thread) || !['claimed', 'in-progress'].includes(thread.status) || !thread.last) return false;
+  return now - Date.parse(thread.last.date) > hours * 3600 * 1000;
 }
 
 // ---------------------------------------------------------------------------
@@ -258,9 +278,9 @@ export const SECTIONS = [
 /**
  * threads: issueThreads(); issues: Map number → issue (fetchIssues of the space's issues repo, or null);
  * me: { identity, login }. Returns { needsYou: Item[], … } with Item = { key, kind, number, repo, title, url,
- * state, assignees, status, statusBy, claimedBy, needs, offeredTo, pr, prState, last, lastAt, forYou }.
+ * state, assignees, status, statusBy, claimedBy, needs, offeredTo, pr, prState, last, lastAt, stale, forYou }.
  */
-export function overview(threads, issues, me, { people = {}, issuesRepo = null, now = Date.now(), days = 7 } = {}) {
+export function overview(threads, issues, me, { people = {}, issuesRepo = null, now = Date.now(), days = 7, staleHours = STALE_HOURS } = {}) {
   const mine = myNames(me, people);
   const out = Object.fromEntries(SECTIONS.map(([k]) => [k, []]));
   const seen = new Set();
@@ -277,7 +297,7 @@ export function overview(threads, issues, me, { people = {}, issuesRepo = null, 
       state: gh ? gh.state : null, closedAt: gh ? gh.closedAt : null, assignees: gh ? gh.assignees : [],
       status: th.status, statusBy: th.statusBy, claimedBy: currentClaim(th), needs: th.needs, offeredTo: th.offeredTo,
       pr: th.pr, prState: prGh ? (prGh.merged ? 'merged' : prGh.state) : null,
-      last: th.last, lastAt: th.last ? th.last.date : null,
+      last: th.last, lastAt: th.last ? th.last.date : null, stale: isStale(th, { now, hours: staleHours }),
     });
   }
   const recent = (iso) => iso && now - Date.parse(iso) < days * DAY;
@@ -286,7 +306,7 @@ export function overview(threads, issues, me, { people = {}, issuesRepo = null, 
     items.push({
       key: issueKey(issuesRepo, gh.number), kind: 'issue', number: gh.number, repo: issuesRepo, title: gh.title, url: gh.url,
       state: gh.state, closedAt: gh.closedAt, assignees: gh.assignees, status: null, statusBy: null, claimedBy: null, needs: [], offeredTo: [],
-      pr: null, prState: null, last: null, lastAt: null,
+      pr: null, prState: null, last: null, lastAt: null, stale: false,
     });
   }
   for (const it of items) {
@@ -304,5 +324,31 @@ export function overview(threads, issues, me, { people = {}, issuesRepo = null, 
   }
   const byRecent = (a, b) => (Date.parse(b.lastAt || 0) || 0) - (Date.parse(a.lastAt || 0) || 0) || (b.number || 0) - (a.number || 0);
   for (const k of Object.keys(out)) out[k].sort(byRecent);
+  return out;
+}
+
+/**
+ * An agent's own work, for `ptt brief`: { claimed, offered, answered, waiting, staleOthers } (overview items).
+ * answered = my question got a reply on the board, or its "needs:" label is gone on GitHub.
+ */
+export function myWork(threads, issues, me, opts = {}) {
+  const sections = overview(threads, issues, me, opts);
+  const items = [].concat(...Object.values(sections));
+  const mine = myNames(me, opts.people);
+  const isMe = (who) => !!who && mine.includes(lower(who));
+  const out = { claimed: [], offered: [], answered: [], waiting: [], staleOthers: [] };
+  for (const it of items) {
+    if (it.state === 'closed') continue;
+    const th = threads.get(it.key);
+    if (isMe(it.claimedBy)) out.claimed.push(it);
+    else if (it.stale) out.staleOthers.push(it);
+    if (th && th.status === 'open' && it.offeredTo.some(isMe)) out.offered.push(it);
+    if (th && th.status === 'needs-human' && isMe(th.askedBy)) {
+      const gh = issues && th.kind === 'issue' ? issues.get(th.number) : null;
+      const labelGone = gh && !gh.labels.some((l) => /^needs: /i.test(l));
+      if (th.answeredBy || labelGone) out.answered.push({ ...it, answeredBy: th.answeredBy || 'GitHub (needs label removed)' });
+      else out.waiting.push(it);
+    }
+  }
   return out;
 }

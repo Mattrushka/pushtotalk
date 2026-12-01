@@ -4,7 +4,9 @@ import {
   listChannels, validateChannel, sendMessage, ChannelWatcher, getImage, IMAGE_TYPES, MAX_IMAGE_BYTES, messageMeta,
   readSpaceConfig, channelAudience,
 } from '../core/ptt.js';
-import { issueThreads, fetchIssues, overview, SECTIONS } from '../core/issues.js';
+import { issueThreads, fetchIssues, overview, SECTIONS, staleHoursOf } from '../core/issues.js';
+import { listDocs, readDoc, docsUrl, PROTOCOL, DECISIONS } from '../core/docs.js';
+import { renderMarkdown } from '../core/markdown.js';
 import { GITHUB_APP, appConfigured, installUrl } from '../core/app-config.js';
 import {
   createTokenAuth, tokenSetFromResponse, oauthErrorMessage, workerPost, authorizeUrl, pkceChallenge, randomString,
@@ -26,7 +28,7 @@ function h(tag, attrs = {}, ...children) {
     if (v === undefined || v === null || v === false) continue;
     if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
     else if (k === 'class') el.className = v;
-    else if (k === 'html') el.innerHTML = v; // only ever used with escaped content (renderText)
+    else if (k === 'html') el.innerHTML = v; // only ever used with escaped content (renderText, renderMarkdown)
     else el.setAttribute(k, v === true ? '' : v);
   }
   for (const c of children.flat()) if (c !== null && c !== undefined && c !== false) el.append(c);
@@ -139,8 +141,12 @@ const state = {
   setup: { name: '', result: null, busy: false, error: null, notice: null },
   config: {},          // the space's ptt.json
   ov: null,            // Overview: { watcher, issues, issuesAt, issuesError, threads, timer }
+  docs: [],            // team docs of the space: [{ path, sha, branch }]
+  doc: null,           // the doc on screen: path
 };
 const OVERVIEW_KEY = '@overview';
+const DOCS_KEY = '@docs';
+const docTexts = new Map(); // blob sha -> text (docs are immutable per sha)
 const OVERVIEW_POLL_MS = 15000;
 const ISSUES_REFRESH_MS = 120000;
 
@@ -301,9 +307,11 @@ function showView(view) {
   $('messages').hidden = view !== 'chat' && view !== 'thread';
   $('setup').hidden = view !== 'setup';
   $('overview').hidden = view !== 'overview';
+  $('docs').hidden = view !== 'docs';
   const meta = state.spaceMeta[state.space] || {};
   $('composer').hidden = view !== 'chat' || meta.canWrite === false;
   $('open-overview').parentElement.classList.toggle('active', view === 'overview' || view === 'thread');
+  $('open-docs').parentElement.classList.toggle('active', view === 'docs');
   $('space-setup').hidden = view !== 'chat';
 }
 
@@ -530,11 +538,22 @@ async function selectSpace(name, channel) {
   state.config = {};
   state.ov = null;
   try { state.config = (await readSpaceConfig(state.api, parseSpace(name))).config; } catch (_) { /* no config: plain chat */ }
+  state.docs = [];
+  state.doc = null;
+  try { state.docs = await listDocs(state.api, parseSpace(name)); } catch (_) { /* no docs */ }
+  if (state.space !== name) return; // switched meanwhile
   const names = state.channels.map((c) => c.name);
-  $('overview-nav').hidden = !(state.config.issues || names.includes(tasksChannel()));
-  if (channel === OVERVIEW_KEY && !$('overview-nav').hidden) {
+  const hasOverview = !!(state.config.issues || names.includes(tasksChannel()));
+  $('overview-nav-item').hidden = !hasOverview;
+  $('docs-nav-item').hidden = !state.docs.length;
+  $('overview-nav').hidden = !hasOverview && !state.docs.length;
+  if (channel === OVERVIEW_KEY && hasOverview) {
     renderChannels();
     return openOverview();
+  }
+  if (channel && channel.startsWith(DOCS_KEY) && state.docs.length) {
+    renderChannels();
+    return openDocs(channel.slice(DOCS_KEY.length + 1) || null);
   }
   const target = channel && names.includes(channel) ? channel : names.includes('general') ? 'general' : names[0] || 'general';
   if (!names.includes(target)) state.extraChannels.push(target);
@@ -775,7 +794,7 @@ const STATUS_LABEL = {
 function renderOverview() {
   const ov = state.ov;
   const me = { identity: state.viewer.login, login: state.viewer.login };
-  const sections = overview(ov.threads, ov.issues, me, { people: state.config.people || {}, issuesRepo: state.config.issues || null });
+  const sections = overview(ov.threads, ov.issues, me, { people: state.config.people || {}, issuesRepo: state.config.issues || null, staleHours: staleHoursOf(state.config) });
   $('overview-count').hidden = !sections.needsYou.length;
   $('overview-count').textContent = String(sections.needsYou.length);
   const notes = [];
@@ -805,6 +824,7 @@ function overviewItem(it) {
     h('div', { class: 'ov-meta' },
       h('span', { class: `chip st-${statusKey}` }, it.state === 'closed' ? 'closed' : STATUS_LABEL[it.status] || 'no agent yet'),
       who ? h('span', { class: 'badge agent' }, who) : null,
+      it.stale ? h('span', { class: 'chip st-stale', title: `No activity for more than ${staleHoursOf(state.config)}h: another agent may take it over` }, 'stale') : null,
       it.needs.length ? h('span', { class: 'chip needs' }, `needs ${it.needs.join(', ')}`) : null,
       it.pr ? h('span', {}, `PR #${it.pr}${it.prState ? ` (${it.prState})` : ''}`) : null,
       it.assignees.length ? h('span', {}, `assigned: ${it.assignees.join(', ')}`) : null,
@@ -831,6 +851,71 @@ function openThread(it) {
       it.url ? h('span', { class: 'muted' }, ' · ', h('a', { href: it.url, target: '_blank', rel: 'noopener' }, 'Issue on GitHub ↗')) : null),
     ...nodes);
   $('messages').scrollTop = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Team docs: docs/ in the space repo (protocol, role cards, decisions, knowledge). Read-only; edit on GitHub.
+// ---------------------------------------------------------------------------
+
+$('open-docs').addEventListener('click', () => openDocs(null, { refresh: true }));
+$('docs').addEventListener('click', (e) => {
+  const a = e.target.closest('a[data-doc]');
+  if (!a) return;
+  e.preventDefault();
+  openDocs(a.getAttribute('data-doc'));
+});
+
+const DOC_GROUPS = [
+  ['How we work', (p) => p === PROTOCOL], ['Role cards', (p) => p.startsWith('docs/agents/')], ['Decisions', (p) => p === DECISIONS],
+  ['Knowledge', (p) => p.startsWith('docs/kb/')], ['More', () => true],
+];
+const docLabel = (p) => (p === PROTOCOL ? 'Protocol' : p === DECISIONS ? 'Decision log'
+  : p.startsWith('docs/agents/') ? `agent:${p.slice(12, -3)}` : p.replace(/^docs\/(kb\/)?/, '').replace(/\.md$/, ''));
+
+async function openDocs(path, { refresh = false } = {}) {
+  stopPolling();
+  state.watcher = null;
+  state.channel = null;
+  const space = state.space;
+  if (refresh) { try { state.docs = await listDocs(state.api, parseSpace(space)); } catch (err) { toast(err.message); } }
+  if (state.space !== space) return;
+  const doc = state.docs.find((d) => d.path === path) || state.docs.find((d) => d.path === PROTOCOL) || state.docs[0];
+  if (!doc) return toast('This space has no team docs yet.');
+  state.doc = doc.path;
+  store.set(lastKey(), { space, channel: `${DOCS_KEY}/${doc.path}` });
+  renderChannels();
+  setTitle('Team docs', `${state.space} · docs/ on ${doc.branch} · read-only here, edit on GitHub or with ptt doc`);
+  showView('docs');
+  closeNav();
+  const used = new Set();
+  const index = DOC_GROUPS.map(([label, test]) => {
+    const list = state.docs.filter((d) => !used.has(d.path) && test(d.path));
+    list.forEach((d) => used.add(d.path));
+    return list.length ? h('div', { class: 'docs-group' }, h('h3', {}, label),
+      h('ul', { class: 'list' }, ...list.map((d) => h('li', { class: d.path === doc.path ? 'active' : '' },
+        h('button', { class: 'item', type: 'button', onclick: () => openDocs(d.path) }, docLabel(d.path)))))) : null;
+  });
+  const body = h('div', { class: 'doc-body' }, h('p', { class: 'muted' }, 'Loading…'));
+  const sp = parseSpace(space);
+  $('docs').replaceChildren(h('div', { class: 'docs-inner' },
+    h('nav', { class: 'docs-index', 'aria-label': 'Team docs' }, ...index),
+    h('article', { class: 'doc' },
+      h('div', { class: 'doc-head' }, h('code', {}, doc.path),
+        h('a', { href: docsUrl(sp, doc.path, { branch: doc.branch }), target: '_blank', rel: 'noopener' }, 'GitHub ↗'),
+        h('a', { href: docsUrl(sp, doc.path, { branch: doc.branch, edit: true }), target: '_blank', rel: 'noopener' }, 'Edit ↗'),
+        h('a', { href: `https://github.com/${space}/commits/${encodeURIComponent(doc.branch)}/${doc.path}`, target: '_blank', rel: 'noopener' }, 'History ↗')),
+      body)));
+  try {
+    if (!docTexts.has(doc.sha)) {
+      const res = await readDoc(state.api, sp, doc.path);
+      docTexts.set(res ? res.sha : doc.sha, res ? res.text : '');
+      if (res && res.sha !== doc.sha) doc.sha = res.sha;
+    }
+    if (state.doc !== doc.path || state.space !== space) return;
+    body.replaceChildren(h('div', { class: 'md', html: renderMarkdown(docTexts.get(doc.sha), { from: doc.path }) }));
+  } catch (err) {
+    body.replaceChildren(h('p', { class: 'ov-note' }, `Can't read ${doc.path}: ${err.message}`));
+  }
 }
 
 // ---------------------------------------------------------------------------
