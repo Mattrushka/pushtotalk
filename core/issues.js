@@ -93,7 +93,7 @@ const senderOf = (m) => messageMeta(m).from || m.author;
  * Groups board messages into threads: one per issue (Ptt-Issue, the issue named in the text, or inherited from
  * the message replied to), plus one per board-only task (a root post addressed to someone or with a status).
  * Each thread: { key, kind: 'issue'|'task', repo, number, title, messages, status, statusBy, statusAt,
- *                claimedBy, needs, offeredTo, pr, last, askedBy, askedAt, answeredBy }
+ *                claimedBy, needs, offeredTo, pr, last, askedBy, askedAt, answeredBy, askLabeled }
  */
 export function issueThreads(messages, { defaultRepo = null, people = {} } = {}) {
   const sorted = messages.slice().sort(compareMessages);
@@ -118,7 +118,7 @@ export function issueThreads(messages, { defaultRepo = null, people = {} } = {})
         key, kind: issue ? 'issue' : 'task', repo: issue ? issue[0] : null, number: issue ? Number(issue[1]) : null,
         title: issue ? null : meta.text.split('\n')[0].replace(/^for:\s*[^.\n]+\.\s*/i, '').slice(0, 120),
         messages: [], status: null, statusBy: null, statusAt: null, claimedBy: null, needs: [], offeredTo: [], pr: null, last: null,
-        askedBy: null, askedAt: null, answeredBy: null,
+        askedBy: null, askedAt: null, answeredBy: null, askLabeled: false,
       });
     }
     const th = threads.get(key);
@@ -136,7 +136,10 @@ export function issueThreads(messages, { defaultRepo = null, people = {} } = {})
       th.statusBy = senderOf(m);
       th.statusAt = m.date;
       th.needs = status === 'needs-human' ? needs : [];
-      if (status === 'needs-human') { th.askedBy = senderOf(m); th.askedAt = m.date; th.answeredBy = null; }
+      if (status === 'needs-human') {
+        th.askedBy = senderOf(m); th.askedAt = m.date; th.answeredBy = null;
+        th.askLabeled = m.status === 'needs-human' && !!(m.needs && m.needs.length); // `ptt issue ask` put a needs: label on GitHub
+      }
       if (status === 'claimed' || status === 'in-progress') th.claimedBy = senderOf(m);
       if (status === 'open' && meta.to.length) th.offeredTo = meta.to;
     }
@@ -345,7 +348,7 @@ export function myWork(threads, issues, me, opts = {}) {
     if (th && th.status === 'open' && it.offeredTo.some(isMe)) out.offered.push(it);
     if (th && th.status === 'needs-human' && isMe(th.askedBy)) {
       const gh = issues && th.kind === 'issue' ? issues.get(th.number) : null;
-      const labelGone = gh && !gh.labels.some((l) => /^needs: /i.test(l));
+      const labelGone = th.askLabeled && gh && !gh.labels.some((l) => /^needs: /i.test(l));
       if (th.answeredBy || labelGone) out.answered.push({ ...it, answeredBy: th.answeredBy || 'GitHub (needs label removed)' });
       else out.waiting.push(it);
     }

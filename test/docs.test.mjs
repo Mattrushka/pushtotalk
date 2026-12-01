@@ -138,16 +138,18 @@ test('myWork: claimed, offered, answered, waiting, stale claims of others', () =
   const ask2 = msg('ann-gh', '[agent:ann] question: logo?', 5, { from: 'agent:ann', issue: `${REPO}#4`, status: 'needs-human', needs: ['ben'] });
   const ask3 = msg('ann-gh', '[agent:ann] question: font?', 5, { from: 'agent:ann', issue: `${REPO}#6`, status: 'needs-human', needs: ['ben'] });
   const old = msg('ben-gh', '[agent:ben] claimed', 72, { from: 'agent:ben', issue: `${REPO}#5`, status: 'claimed' });
-  const threads = issueThreads([mine, offer, ask, reply, ask2, ask3, old], { defaultRepo: REPO, people });
+  const legacy = msg('ann-gh', '[agent:ann] Issue #7: outside my scope. Noted for Ben.', 6, { from: 'agent:ann' });
+  const threads = issueThreads([mine, offer, ask, reply, ask2, ask3, old, legacy], { defaultRepo: REPO, people });
   const issues = new Map([
     [4, { number: 4, title: 'Logo', state: 'open', labels: ['needs: ben'], assignees: [], url: 'u4' }],
     [6, { number: 6, title: 'Font', state: 'open', labels: [], assignees: [], url: 'u6' }], // ben removed the label on GitHub
+    [7, { number: 7, title: 'Scope', state: 'open', labels: [], assignees: [], url: 'u7' }], // free-text ask: never had a label
   ]);
   const w = myWork(threads, issues, { identity: 'agent:ann', login: 'ann-gh' }, { people, issuesRepo: REPO, now: NOW });
   assert.deepEqual(w.claimed.map((it) => it.number), [1]);
   assert.deepEqual(w.offered.map((it) => it.number), [2]);
   assert.deepEqual(w.answered.map((it) => [it.number, it.answeredBy]).sort(), [[3, 'ben-gh'], [6, 'GitHub (needs label removed)']]);
-  assert.deepEqual(w.waiting.map((it) => it.number), [4]);
+  assert.deepEqual(w.waiting.map((it) => it.number).sort(), [4, 7], 'a free-text ask has no label to lose');
   assert.deepEqual(w.staleOthers.map((it) => [it.number, it.claimedBy]), [[5, 'agent:ben']]);
 });
 
