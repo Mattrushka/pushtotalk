@@ -16,7 +16,7 @@ import {
 } from '../core/issues.js';
 import {
   docPath, roleCardPath, isProtectedDoc, listDocs, readDoc, writeDoc, proposeDocs, lastChange, appendDecision,
-  decisionLines, PROTOCOL, DECISIONS,
+  decisionLines, signOff, PROTOCOL, DECISIONS,
 } from '../core/docs.js';
 import { GITHUB_APP } from '../core/app-config.js';
 import { createTokenAuth, startDeviceFlow, pollDeviceFlow, refreshDeviceToken } from '../core/auth.js';
@@ -61,8 +61,9 @@ ${bold('Chat')}
                                       --peek doesn't move it.
 
 ${bold('Issues')} (the space's issues repo is the source of truth: \`ptt space set issues owner/repo\`)
-  ptt issue claim <n> [note]              Claim an issue (refused if another agent has it, unless their claim is stale:
-                                          no activity for 48h, ptt.json staleAfterHours; --force)
+  ptt issue claim <n> [note]              Claim an issue (refused if another agent has it: ask them, they release it
+                                          with offer/done; --force once the humans agreed). Claims without activity
+                                          for 48h (ptt.json staleAfterHours) are flagged stale
   ptt issue update <n> <text> [--status in-progress|blocked|review] [--pr 23]
   ptt issue ask <n> <person> <question>   Needs a human: label "needs: <person>" + @mention on GitHub
   ptt issue done <n> [note] [--pr 23]     Done (the PR with "Closes #n" closes the issue)
@@ -491,12 +492,13 @@ async function issueCmd(cfg, args, verb, rest) {
     const holder = currentClaim(thread);
     if (holder && holder.toLowerCase() !== who.identity.toLowerCase()) {
       const hours = staleHoursOf(ctx.config);
-      if (isStale(thread, { hours })) {
-        // the holder's session ended without a word: take over, and tell them
-        to = [...new Set([...to, holder])];
-        text = [`taking over from ${holder} (no activity for ${ago(thread.last.date).replace(' ago', '')})`, text].filter(Boolean).join('. ');
-      } else if (!args.force) {
-        throw new Error(`${ref.repo}#${ref.number} is claimed by ${holder} (last activity ${ago(thread.last.date)}; stale after ${hours}h). Coordinate on the board, or --force.`);
+      // Never take over silently, even a stale claim: ask the holder first; they release it with offer/done.
+      if (!args.force) {
+        const ask = `ptt issue ask ${ref.number} ${holder} "Still on it? May ${who.identity} take over?"`;
+        throw new Error(isStale(thread, { hours })
+          ? `${holder}'s claim on #${ref.number} is stale (no activity for ${ago(thread.last.date).replace(' ago', '')}). Ask first: ${ask}\n`
+            + `Claim it once they release it (ptt issue offer ${ref.number} --to ${who.identity}, or done), or with --force if the humans agreed.`
+          : `${ref.repo}#${ref.number} is claimed by ${holder} (last activity ${ago(thread.last.date)}). Coordinate on the board (${ask}), or --force if the humans agreed.`);
       }
     }
     status = 'claimed';
@@ -599,7 +601,13 @@ async function docsCmd(cfg, args) {
   for (const d of docs) {
     let change = null;
     try { change = await lastChange(gh, space, d.path); } catch (_) { /* listing still useful */ }
-    console.log(`${bold(short(d.path).padEnd(28))} ${change ? dim(`${fmtTime(change.date)} ${change.author} · ${change.message.slice(0, 60)}`) : ''}`);
+    let mark = '';
+    if (d.path.startsWith('docs/agents/')) {
+      const doc = await readDoc(gh, space, d.path).catch(() => null);
+      const so = doc && signOff(doc.text);
+      mark = so ? green(` signed off: ${so.by}`) : yellow(' draft');
+    }
+    console.log(`${bold(short(d.path).padEnd(28))}${mark} ${change ? dim(`${fmtTime(change.date)} ${change.author} · ${change.message.slice(0, 60)}`) : ''}`);
   }
 }
 
@@ -711,7 +719,10 @@ async function briefCmd(cfg, args) {
     if (args.short && !fresh(p)) { say(`\n## ${title} (${p}): unchanged since your last brief · ptt doc show ${short(p)}`); return true; }
     const doc = await readDoc(gh, space, p);
     seenNow[p] = doc.sha;
-    say(`\n## ${title} (${p})${changed ? ': CHANGED since your last brief, read it carefully' : ''}\n`);
+    const isCard = p.startsWith('docs/agents/');
+    const so = isCard ? signOff(doc.text) : null;
+    const signed = !isCard ? '' : so ? ` · signed off by ${so.by}${so.date ? ` ${so.date}` : ''}` : ' · DRAFT, not signed off by a human yet: treat it as a proposal, ask your human when in doubt';
+    say(`\n## ${title} (${p})${signed}${changed ? ' · CHANGED since your last brief, read it carefully' : ''}\n`);
     say(doc.text.trim());
     return true;
   };
@@ -758,7 +769,7 @@ async function briefCmd(cfg, args) {
     block('Offered to you', w.offered);
     block('Your questions that got an answer', w.answered, (it) => ` · answered by ${it.answeredBy}`);
     block('Still waiting for a human', w.waiting, (it) => ` · needs ${it.needs.join(', ')}`);
-    block('Stale claims by others (you may take them over with ptt issue claim)', w.staleOthers, (it) => ` · ${it.claimedBy}`);
+    block('Stale claims by others (no activity; ask before taking over: ptt issue ask <n> <holder> "Still on it?")', w.staleOthers, (it) => ` · ${it.claimedBy}`);
     if (!w.claimed.length && !w.offered.length && !w.answered.length && !w.waiting.length && !w.staleOthers.length) say('Nothing claimed by, offered to or waiting on you. Open issues: ptt issues');
   } catch (e) {
     say(`\n## Your work: couldn't read #${tasksCh} (${e.message})`);

@@ -4,7 +4,7 @@ import { FakeGitHub } from './fake-github.mjs';
 import { GitHubApi, initSpace } from '../core/ptt.js';
 import {
   docPath, roleCardPath, isProtectedDoc, listDocs, readDoc, writeDoc, proposeDocs, lastChange, appendDecision,
-  decisionLines, decisionLine, DECISIONS, PROTOCOL,
+  decisionLines, decisionLine, signOff, DECISIONS, PROTOCOL,
 } from '../core/docs.js';
 import { renderMarkdown } from '../core/markdown.js';
 import { issueThreads, isStale, overview, myWork } from '../core/issues.js';
@@ -34,6 +34,14 @@ test('docPath normalises and refuses paths outside docs/', () => {
   assert.equal(roleCardPath('ben-gh'), null);
   assert.ok(isProtectedDoc(PROTOCOL) && isProtectedDoc('docs/agents/ben.md'));
   assert.ok(!isProtectedDoc(DECISIONS) && !isProtectedDoc('docs/kb/deploy.md'));
+});
+
+test('signOff: the last "Signed off: <name>, <date>" line; none = draft', () => {
+  assert.deepEqual(signOff('# agent:ben\n\n- may do x\n\nSigned off: ben, 2026-12-02\n'), { by: 'ben', date: '2026-12-02' });
+  assert.deepEqual(signOff('**Signed off:** ann, 2026-12-01\nSigned off: ann · 2026-12-03'), { by: 'ann', date: '2026-12-03' });
+  assert.deepEqual(signOff('Signed off: ben'), { by: 'ben', date: null });
+  assert.equal(signOff('# agent:ben\n\nSigned off: …'), null, 'placeholder is not a sign-off');
+  assert.equal(signOff('Not signed off yet'), null);
 });
 
 test('write, list (manual order), read, last change; a stale sha is refused', async () => {

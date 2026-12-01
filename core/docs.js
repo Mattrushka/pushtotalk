@@ -35,6 +35,16 @@ export function roleCardPath(identity) {
   return m ? `${DOCS_DIR}/agents/${m[1].toLowerCase()}.md` : null;
 }
 
+/**
+ * A role card's sign-off: the human whose agent it is ends it with "Signed off: gary, 2026-12-02".
+ * Returns { by, date } from the last such line, or null (a draft: the agent should treat it as a proposal).
+ */
+export function signOff(text) {
+  const hits = [...String(text || '').matchAll(/^\s*(?:[*_]{1,2})?Signed off(?:[*_]{1,2})?:?\s*(?:[*_]{1,2})?\s*([A-Za-z0-9][A-Za-z0-9:._-]*)\s*[,·–—-]?\s*(\d{4}-\d{2}-\d{2})?/gim)];
+  const m = hits[hits.length - 1];
+  return m ? { by: m[1], date: m[2] || null } : null;
+}
+
 /** The rules agents work under: changed only through a reviewed pull request when an agent writes them. */
 export const isProtectedDoc = (path) => path === PROTOCOL || path.startsWith(`${DOCS_DIR}/agents/`);
 

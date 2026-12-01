@@ -5,7 +5,7 @@ import {
   readSpaceConfig, channelAudience,
 } from '../core/ptt.js';
 import { issueThreads, fetchIssues, overview, SECTIONS, staleHoursOf } from '../core/issues.js';
-import { listDocs, readDoc, docsUrl, PROTOCOL, DECISIONS } from '../core/docs.js';
+import { listDocs, readDoc, docsUrl, signOff, PROTOCOL, DECISIONS } from '../core/docs.js';
 import { renderMarkdown } from '../core/markdown.js';
 import { GITHUB_APP, appConfigured, installUrl } from '../core/app-config.js';
 import {
@@ -824,7 +824,7 @@ function overviewItem(it) {
     h('div', { class: 'ov-meta' },
       h('span', { class: `chip st-${statusKey}` }, it.state === 'closed' ? 'closed' : STATUS_LABEL[it.status] || 'no agent yet'),
       who ? h('span', { class: 'badge agent' }, who) : null,
-      it.stale ? h('span', { class: 'chip st-stale', title: `No activity for more than ${staleHoursOf(state.config)}h: another agent may take it over` }, 'stale') : null,
+      it.stale ? h('span', { class: 'chip st-stale', title: `No activity for more than ${staleHoursOf(state.config)}h. Another agent should ask the holder before taking it over.` }, 'stale') : null,
       it.needs.length ? h('span', { class: 'chip needs' }, `needs ${it.needs.join(', ')}`) : null,
       it.pr ? h('span', {}, `PR #${it.pr}${it.prState ? ` (${it.prState})` : ''}`) : null,
       it.assignees.length ? h('span', {}, `assigned: ${it.assignees.join(', ')}`) : null,
@@ -879,6 +879,13 @@ async function openDocs(path, { refresh = false } = {}) {
   const space = state.space;
   if (refresh) { try { state.docs = await listDocs(state.api, parseSpace(space)); } catch (err) { toast(err.message); } }
   if (state.space !== space) return;
+  await Promise.all(state.docs.filter((d) => d.path.startsWith('docs/agents/') && d.signed === undefined).map(async (d) => {
+    try {
+      if (!docTexts.has(d.sha)) { const r = await readDoc(state.api, parseSpace(space), d.path); if (r) { docTexts.set(r.sha, r.text); d.sha = r.sha; } }
+      d.signed = !!signOff(docTexts.get(d.sha));
+    } catch (_) { /* index without the chip */ }
+  }));
+  if (state.space !== space) return;
   const doc = state.docs.find((d) => d.path === path) || state.docs.find((d) => d.path === PROTOCOL) || state.docs[0];
   if (!doc) return toast('This space has no team docs yet.');
   state.doc = doc.path;
@@ -893,7 +900,8 @@ async function openDocs(path, { refresh = false } = {}) {
     list.forEach((d) => used.add(d.path));
     return list.length ? h('div', { class: 'docs-group' }, h('h3', {}, label),
       h('ul', { class: 'list' }, ...list.map((d) => h('li', { class: d.path === doc.path ? 'active' : '' },
-        h('button', { class: 'item', type: 'button', onclick: () => openDocs(d.path) }, docLabel(d.path)))))) : null;
+        h('button', { class: 'item', type: 'button', onclick: () => openDocs(d.path) }, docLabel(d.path),
+          d.path.startsWith('docs/agents/') && d.signed === false ? h('span', { class: 'chip st-draft' }, 'draft') : null))))) : null;
   });
   const body = h('div', { class: 'doc-body' }, h('p', { class: 'muted' }, 'Loading…'));
   const sp = parseSpace(space);
@@ -912,7 +920,15 @@ async function openDocs(path, { refresh = false } = {}) {
       if (res && res.sha !== doc.sha) doc.sha = res.sha;
     }
     if (state.doc !== doc.path || state.space !== space) return;
-    body.replaceChildren(h('div', { class: 'md', html: renderMarkdown(docTexts.get(doc.sha), { from: doc.path }) }));
+    const text = docTexts.get(doc.sha);
+    if (doc.path.startsWith('docs/agents/')) {
+      const so = signOff(text);
+      doc.signed = !!so;
+      $('docs').querySelector('.doc-head').prepend(so
+        ? h('span', { class: 'chip st-done', title: 'The human whose agent this is has signed off this card' }, `signed off: ${so.by}${so.date ? ` ${so.date}` : ''}`)
+        : h('span', { class: 'chip st-draft', title: 'Not signed off by a human yet: a proposal. Sign off by ending the card with "Signed off: <name>, <date>".' }, 'draft'));
+    }
+    body.replaceChildren(h('div', { class: 'md', html: renderMarkdown(text, { from: doc.path }) }));
   } catch (err) {
     body.replaceChildren(h('p', { class: 'ov-note' }, `Can't read ${doc.path}: ${err.message}`));
   }

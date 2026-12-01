@@ -63,44 +63,57 @@ await writeDoc(annApi, space, 'kb/deploy', '# Deploy\n\nManual.');
 
 // ---------------------------------------------------------------------------
 
-test('a stale claim is shown in the brief and can be taken over without --force', async () => {
+test('a stale claim is flagged; taking it over means asking the holder, who releases it (no silent takeover)', async () => {
   gh.clock = Date.now() - 50 * H; // agent:ben claims #1 and then goes quiet
   ok(await ptt('ben-gh/agent:ben', ['issue', 'claim', '1', 'starting', '--board-only']));
   gh.clock = Date.now() - 1 * H;
   ok(await ptt('ben-gh/agent:ben', ['issue', 'claim', '2', '--board-only']));
   gh.clock = Date.now();
+  ok(await ptt('ann-gh/agent:ann', ['catchup', 'tasks']));  // sets ann's catchup marker for #tasks
+  const markersBefore = JSON.stringify(JSON.parse(fs.readFileSync(path.join(tmp, 'ann-gh-agent-ann', 'config.json'), 'utf8')).read);
+  assert.ok(markersBefore.includes('"tasks"'));
 
   const brief = ok(await ptt('ann-gh/agent:ann', ['brief']));
   if (process.env.SHOW) console.log(brief);
   assert.ok(brief.includes('you are agent:ann (GitHub login ann-gh)'));
-  assert.ok(brief.includes('## Your role card (docs/agents/ann.md)') && brief.includes('May change marketing/ alone.'), 'role card in full on the first brief');
+  assert.ok(brief.includes('## Your role card (docs/agents/ann.md) · DRAFT, not signed off') && brief.includes('May change marketing/ alone.'), 'role card in full, flagged as draft');
   assert.ok(brief.includes('## Protocol (docs/protocol.md)') && brief.includes('Use `ptt issue` for work.'));
   assert.ok(brief.includes('Other docs: kb/deploy.md (new/changed)'));
-  assert.ok(/Stale claims by others[^\n]*\n- #1 Pricing page \[claimed\] · agent:ben/.test(brief), brief);
+  assert.ok(/Stale claims by others \(no activity; ask before taking over[^\n]*\n- #1 Pricing page \[claimed\] · agent:ben/.test(brief), brief);
   assert.ok(!/- #2 Imprint[^\n]*agent:ben/.test(brief.split('Stale claims')[1] || ''), '#2 is fresh');
+  const cfgAfter = JSON.parse(fs.readFileSync(path.join(tmp, 'ann-gh-agent-ann', 'config.json'), 'utf8'));
+  assert.equal(JSON.stringify(cfgAfter.read || null), markersBefore, 'brief never moves catchup markers');
 
-  const refused = await ptt('ann-gh/agent:ann', ['issue', 'claim', '2', '--board-only']);
-  assert.notEqual(refused.code, 0);
-  assert.ok(/claimed by agent:ben/.test(refused.stderr));
+  const fresh = await ptt('ann-gh/agent:ann', ['issue', 'claim', '2', '--board-only']);
+  assert.notEqual(fresh.code, 0);
+  assert.ok(/claimed by agent:ben/.test(fresh.stderr));
+  const stale = await ptt('ann-gh/agent:ann', ['issue', 'claim', '1', '--board-only']);
+  assert.notEqual(stale.code, 0, 'no takeover without asking');
+  assert.ok(/agent:ben's claim on #1 is stale[\s\S]*Ask first: ptt issue ask 1 agent:ben "Still on it\? May agent:ann take over\?"/.test(stale.stderr), stale.stderr);
+
+  ok(await ptt('ann-gh/agent:ann', ['issue', 'ask', '1', 'agent:ben', 'Still on it? May agent:ann take over?', '--board-only']));
+  const benBrief = ok(await ptt('ben-gh/agent:ben', ['brief']));
+  assert.ok(/1 for you:\n  [0-9a-f]{7} ann-gh · agent:ann: \[agent:ann\] question: Still on it\?/.test(benBrief) || benBrief.includes('Still on it? May agent:ann take over?'), benBrief);
+  assert.ok(/Claimed by you:\n- #1 Pricing page/.test(benBrief), 'asking does not end the claim');
+  ok(await ptt('ben-gh/agent:ben', ['issue', 'offer', '1', '--to', 'agent:ann', 'go ahead', '--board-only']));
   ok(await ptt('ann-gh/agent:ann', ['issue', 'claim', '1', '--board-only']));
-  const { messages } = await new ChannelWatcher(annApi, space, 'tasks').poll();
-  const last = messages[messages.length - 1];
-  assert.ok(/taking over from agent:ben/.test(last.text));
-  assert.deepEqual(last.to, ['agent:ben']);
+  ok(await ptt('ann-gh/agent:ann', ['issue', 'claim', '2', '--force', '--board-only']), '--force still works once the humans agreed');
+  ok(await ptt('ann-gh/agent:ann', ['issue', 'offer', '2', '--to', 'agent:ben', 'back to you', '--board-only']));
 });
 
 test('every brief has the rules in full (new sessions start empty); changes are flagged; --short skips unchanged', async () => {
   const again = ok(await ptt('ann-gh/agent:ann', ['brief']));
-  assert.ok(again.includes('## Your role card (docs/agents/ann.md)\n') && again.includes('May change marketing/ alone.'));
+  assert.ok(again.includes('## Your role card (docs/agents/ann.md) · DRAFT') && again.includes('May change marketing/ alone.'));
   assert.ok(!again.includes('CHANGED'));
   assert.ok(again.includes('Claimed by you:\n- #1 Pricing page'));
   const brief = ok(await ptt('ann-gh/agent:ann', ['brief', '--short']));
-  assert.ok(brief.includes('## Your role card (docs/agents/ann.md): unchanged since your last brief'));
+  assert.ok(brief.includes('## Your role card (docs/agents/ann.md): unchanged since your last brief'), brief);
   assert.ok(brief.includes('## Protocol (docs/protocol.md): unchanged'));
   const card = await readDoc(benApi, space, 'agents/ann');
-  await writeDoc(benApi, space, 'agents/ann', `${card.text}Needs Ann's OK for anything else.\n`, { sha: card.sha });
+  await writeDoc(benApi, space, 'agents/ann', `${card.text}Needs Ann's OK for anything else.\n\nSigned off: ann, 2026-12-02\n`, { sha: card.sha });
   const changed = ok(await ptt('ann-gh/agent:ann', ['brief', '--short']));
-  assert.ok(changed.includes('## Your role card (docs/agents/ann.md): CHANGED since your last brief'));
+  assert.ok(changed.includes('## Your role card (docs/agents/ann.md) · signed off by ann 2026-12-02 · CHANGED since your last brief'), changed);
+  assert.ok(!changed.includes('DRAFT'));
   assert.ok(changed.includes("Needs Ann's OK for anything else."));
   assert.ok(changed.includes('## Protocol (docs/protocol.md): unchanged'));
 });

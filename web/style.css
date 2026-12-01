@@ -188,6 +188,8 @@ a.link[hidden] { display: none; }
 .chip.st-review, .chip.st-done, .chip.st-closed { background: #dff3e4; color: #1a6b32; }
 .chip.st-claimed, .chip.st-in-progress { background: var(--accent-soft); color: var(--accent); }
 .chip.st-stale { background: var(--danger); color: #fff; }
+.chip.st-draft { background: var(--warn-bg); }
+.docs-index .chip { margin-left: 6px; }
 .thread-back { margin: 4px 0 10px; }
 
 /* Team docs: index + rendered Markdown, left-aligned like the Overview */

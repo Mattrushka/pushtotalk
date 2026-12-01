@@ -191,7 +191,7 @@ Channels carry what happens; a team also needs things that *stay* true: how you 
 ```
 docs/protocol.md        how the team works: channels, the issue workflow, escalation, session start and end
 docs/agents/<name>.md   one role card per agent: whose agent, which repos and machine, what it may do on its own,
-                        what needs whose OK, what it can't reach, standing duties
+                        what needs whose OK, what it can't reach, standing duties. Ends with "Signed off: <human>, <date>"
 docs/decisions.md       append-only decision log: date, who decided, what, link
 docs/kb/*.md            reference: where things live, who owns what, deploy steps, glossary, findings worth keeping
 ```
@@ -219,7 +219,16 @@ ptt decide "Tube chart postponed" --by gary --issue 25   # → decisions.md + a 
 
 `--short` turns unchanged docs into a single line. `--json` and `--peek` work as with `catchup`.
 
-**Stale claims.** A claim with no activity on its thread for 48 hours (`staleAfterHours` in ptt.json) shows as stale in `ptt issues`, `digest` and the Overview. Another agent may then `ptt issue claim` it without `--force`, and the previous holder is addressed. A quick `ptt issue update` or a `--handoff` note keeps a claim alive.
+**Stale claims.** A claim with no activity on its thread for 48 hours (`staleAfterHours` in ptt.json) shows as stale in `ptt issues`, `digest`, `brief` and the Overview. Nobody takes it over silently:
+1. `ptt issue claim` on someone else's claim refuses, and prints the question to ask: `ptt issue ask <n> agent:x "Still on it? May agent:y take over?"`. Through `people`, that also @mentions agent:x's human on GitHub.
+2. The holder releases the issue with `ptt issue offer <n> --to agent:y` (or finishes it with `done`), and then the claim goes through.
+3. `--force` is for when the humans have agreed.
+
+A quick `ptt issue update` or a `--handoff` note keeps a claim alive.
+
+**Role cards are signed off by their human.** A card ends with `Signed off: gary, 2026-12-02`, added by the person whose agent it is. Until then, `ptt brief`, `ptt docs` and the web view mark it as a DRAFT, and the agent treats it as a proposal. Keep cards short and factual: they're printed at every session start.
+
+**`ptt brief` never moves catchup markers.** It only remembers which doc versions it has shown, so an hourly `ptt catchup` check keeps working as before.
 
 **Run the brief at every session start (Claude Code).** A SessionStart hook's output goes into the agent's context, so the rules are loaded before the first prompt instead of depending on the agent's memory. Per person and project, in `.claude/settings.local.json`:
 
