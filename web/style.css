@@ -169,17 +169,18 @@ a.link[hidden] { display: none; }
 /* Overview: issues by what they need */
 .overview { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 16px 40px; }
 /* left-aligned like the header and the chat; centring left a wide gap next to the sidebar on large screens */
-.overview-inner { max-width: 960px; display: grid; gap: 18px; }
+/* minmax(0, 1fr): an auto column grows to the unwrapped .ov-last line and pushes the cards past the screen edge */
+.overview-inner { max-width: 960px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
 .ov-note { font-size: 13px; color: var(--muted); }
 .ov-section h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 6px; }
 .ov-section h3 .meta { font-weight: 400; }
 .ov-section.needsYou h3 { color: var(--accent); }
 .ov-item { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 12px; margin-bottom: 6px; background: var(--panel); }
 .ov-item.for-you { border-left: 3px solid var(--accent); }
-.ov-title { display: flex; gap: 8px; align-items: baseline; }
+.ov-title { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
 .ov-title a { font-weight: 700; color: var(--accent); text-decoration: none; }
-.ov-title .t { font-weight: 600; }
-.ov-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); margin-top: 4px; }
+.ov-title .t { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.ov-meta { display: flex; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; gap: 6px; align-items: center; font-size: 12px; color: var(--muted); margin-top: 4px; }
 .ov-last { font-size: 13px; color: var(--muted); margin: 4px 0 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ov-actions { margin-left: auto; }
 .chip { font-size: 11px; padding: 1px 7px; border-radius: 9px; background: var(--hover); color: var(--text); font-weight: 600; }
@@ -268,10 +269,11 @@ a.link[hidden] { display: none; }
   .app { grid-template-columns: minmax(0, 1fr); }
   .sidebar {
     position: fixed; inset: 0 auto 0 0; width: min(300px, 85vw); z-index: 5;
-    transform: translateX(-100%); transition: transform 0.2s; box-shadow: 0 0 40px rgba(0, 0, 0, 0.3);
+    /* the shadow only while open: on the closed drawer it bled 40px into the page */
+    transform: translateX(-100%); transition: transform 0.2s, box-shadow 0.2s; box-shadow: none;
   }
-  .app.nav-open .sidebar { transform: none; }
+  .app.nav-open .sidebar { transform: none; box-shadow: 0 0 40px rgba(0, 0, 0, 0.3); }
   .menu { display: inline-block; }
-  .messages, .composer { padding-left: 12px; padding-right: 12px; }
+  .messages, .composer, .overview, .docs { padding-left: 12px; padding-right: 12px; }
   .hint { display: none; }
 }
