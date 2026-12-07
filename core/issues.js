@@ -126,7 +126,7 @@ export function issueThreads(messages, { defaultRepo = null, people = {} } = {})
     th.last = m;
 
     // a question is answered by the next message in the thread from someone else
-    if (th.askedBy && !th.answeredBy && m.date > th.askedAt && lower(senderOf(m)) !== lower(th.askedBy)) th.answeredBy = senderOf(m);
+    if (th.askedBy && !th.answeredBy && Date.parse(m.date) > Date.parse(th.askedAt) && lower(senderOf(m)) !== lower(th.askedBy)) th.answeredBy = senderOf(m);
     let status = m.status || inferred.status;
     const needs = (m.needs && m.needs.length ? m.needs : inferred.needs).map(lower);
     if (status === 'note') status = null;

@@ -103,6 +103,7 @@ test('catchup --mine --since sees the reply (fresh fetch, own messages skipped)'
   assert.deepEqual(list.map((m) => m.text), ['got it']);
   assert.equal(list[0].author, 'ben-gh');
   assert.equal(list[0].addressedToMe, true);
+  assert.match(list[0].date, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/, 'UTC like the API, not the author offset');
 });
 
 test('a second message from the same session builds on the branch', async () => {

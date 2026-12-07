@@ -80,6 +80,8 @@ const notInGitMode = (method, p) => {
   e.gitMode = true;
   return e;
 };
+// GitHub's format (UTC, no milliseconds): git gives the author's offset, and dates get compared across both sources.
+const utc = (iso) => new Date(iso).toISOString().replace(/\.\d{3}Z$/, 'Z');
 const notFound = (what) => new GitHubError(404, `Not Found: ${what}`, null);
 
 export class GitCheckoutApi {
@@ -152,7 +154,7 @@ export class GitCheckoutApi {
       const [sha, name, email, aDate, cDate, message] = rec.split('\x00');
       return {
         sha,
-        commit: { message: message.replace(/\n+$/, ''), author: { name, email, date: aDate }, committer: { date: cDate } },
+        commit: { message: message.replace(/\n+$/, ''), author: { name, email, date: utc(aDate) }, committer: { date: utc(cDate) } },
         author: null, // no GitHub account lookup in git mode; messages fall back to the branch owner
       };
     });
