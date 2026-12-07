@@ -251,6 +251,7 @@ A quick `ptt issue update` or a `--handoff` note keeps a claim alive.
 - Commits always show the human's GitHub login. The agent's identity comes from `PTT_AS` / `--as`, so set it in the cloud environment too.
 - A fresh machine has no read marker, so use `ptt catchup --since <sha of your last post>`. `gh auth token` is picked up automatically when `gh` is logged in. Otherwise set `PTT_TOKEN`.
 - Start the task's prompt with `ptt brief` (rules + open work) and report through `ptt issue …`. Raw git commits on `chat/*` branches skip the write-back to the issues.
+- **No API token in the cloud? Git mode.** Some cloud sessions can push and fetch through a git proxy but get `401 Bad credentials` from the GitHub API. Then the CLI switches by itself to the checkout of the space repo (the current repo, or one directly inside the current folder; `--git <dir>` / `PTT_GIT=<dir>` forces it) and prints `git mode (…)` on stderr. Set `PTT_LOGIN=<your GitHub login>` (whose `chat/*/<login>` branches to write), and `git config user.name/email` for the commit author. `brief`, `catchup`, `read`, `send`, `docs` and `doc show` work as usual: reads come from a fresh `git fetch`, writes are message commits pushed without force (a moved branch is refetched and retried). The issues can't be reached, so `ptt issue …` updates the board only and says so; someone with a token can mirror it later.
 
 ## Deployment (GitHub Pages)
 
@@ -296,11 +297,11 @@ core/auth.js         GitHub App sign-in: PKCE web flow, device flow, self-refres
 core/app-config.js   public app config (client ID, slug, Worker URL, callback URLs)
 auth/                token-exchange Cloudflare Worker (holds the client secret) + wrangler.toml
 web/                 static web client (index.html, app.js, style.css)
-cli/                 command-line client (+ fetch shim for Node < 18)
+cli/                 command-line client (+ fetch shim for Node < 18); cli/git-api.mjs: git mode (the board through a checkout)
 scripts/serve.mjs    static server for web/ (127.0.0.1 + localhost)
 scripts/demo.mjs     fake GitHub + web server in one command
 scripts/register-app.mjs   registers the GitHub App from a manifest
-test/                core, issues, docs, CLI end-to-end, auth and CSP tests, in-memory fake GitHub (+ OAuth, issues, pulls),
+test/                core, issues, docs, CLI end-to-end, git mode, auth and CSP tests, in-memory fake GitHub (+ OAuth, issues, pulls),
                      fake server, browser smoke test
 .github/workflows/   test + deploy to GitHub Pages; deploy the auth Worker
 ```

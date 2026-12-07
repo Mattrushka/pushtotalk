@@ -19,6 +19,7 @@ import {
   decisionLines, signOff, PROTOCOL, DECISIONS,
 } from '../core/docs.js';
 import { GITHUB_APP } from '../core/app-config.js';
+import { FallbackApi } from './git-api.mjs';
 import { createTokenAuth, startDeviceFlow, pollDeviceFlow, refreshDeviceToken } from '../core/auth.js';
 
 const CONFIG_DIR = process.env.PTT_CONFIG_DIR || path.join(os.homedir(), '.config', 'pushtotalk');
@@ -103,6 +104,10 @@ ${bold('Agents')}
 
   Global: --space owner/repo  (overrides the default space)
   Token: \`ptt login\`, PTT_TOKEN/GITHUB_TOKEN, or — with nothing set — \`gh auth token\` automatically.
+  Git mode (no API token, e.g. in a cloud session): with no token, or when GitHub answers 401, the board is read
+  and written through a git checkout of the space repo (the current repo, one directly inside the current folder,
+  or --git <dir> / PTT_GIT=<dir> to force it). Set PTT_LOGIN to your GitHub login. Issues stay out of reach:
+  \`ptt issue …\` posts on the board only.
 `;
 
 // ---------------------------------------------------------------------------
@@ -152,14 +157,33 @@ function appAuth(cfg) {
   });
 }
 
-function api(cfg) {
+function githubApi(cfg) {
   const envToken = process.env.PTT_TOKEN || process.env.GITHUB_TOKEN;
   if (!envToken && cfg.auth && GITHUB_APP.clientId) {
     return new GitHubApi({ auth: appAuth(cfg), app: { slug: GITHUB_APP.slug }, fetch: fetchImpl, baseUrl: API_URL });
   }
   const token = resolveToken(cfg);
-  if (!token) throw new Error('Not signed in. Run `ptt login` (or `ptt login <token>`, or set PTT_TOKEN).');
-  return new GitHubApi({ token, fetch: fetchImpl, baseUrl: API_URL });
+  return token ? new GitHubApi({ token, fetch: fetchImpl, baseUrl: API_URL }) : null;
+}
+
+/**
+ * The GitHub API, or git mode (cli/git-api.mjs): the board through a local checkout of the space repo when there
+ * is no token or GitHub answers 401, or always with --git <dir> / PTT_GIT. Git mode can't reach issues.
+ */
+let gitNoticeShown = false;
+function api(cfg) {
+  const forceGit = !!process.env.PTT_GIT;
+  const primary = forceGit ? null : githubApi(cfg);
+  return new FallbackApi({
+    primary,
+    forceGit,
+    login: process.env.PTT_LOGIN || cfg.login || null,
+    onSwitch: ({ dir, slug, reason }) => {
+      if (gitNoticeShown) return;
+      gitNoticeShown = true;
+      console.error(dim(`git mode (${reason}): ${slug} through the checkout at ${dir}. GitHub issues can't be read or updated.`));
+    },
+  });
 }
 
 async function deviceLogin(cfg) {
@@ -540,7 +564,8 @@ async function issueCmd(cfg, args, verb, rest) {
         link: `https://github.com/${space.owner}/${space.repo}/commit/${res.sha}`, people,
       });
     } catch (e) {
-      out.githubError = e.message;
+      if (e.gitMode) out.githubSkipped = 'git mode: no GitHub API';
+      else out.githubError = e.message;
     }
   }
   if (args.json) return console.log(JSON.stringify(out));
@@ -552,6 +577,8 @@ async function issueCmd(cfg, args, verb, rest) {
   if (out.github) {
     const lab = [...out.github.added.map((l) => `+${l}`), ...out.github.removed.map((l) => `−${l}`)].join(' ');
     console.log(dim(`issue: comment ${out.github.comment || ''}${lab ? ` · labels ${lab}` : ''}`));
+  } else if (out.githubSkipped) {
+    console.log(yellow(`Board only: ${ref.repo}#${ref.number} is not updated (${out.githubSkipped}). Someone signed in can mirror it later.`));
   } else if (out.githubError) {
     console.error(red(`The board is updated, but writing to ${ref.repo}#${ref.number} failed: ${out.githubError}`));
     process.exitCode = 1;
@@ -710,6 +737,7 @@ async function briefCmd(cfg, args) {
 
   say(`# pushtotalk brief · ${name} · you are ${me.identity}${me.identity !== me.login ? ` (GitHub login ${me.login})` : ''} · ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC`);
   if (marks.at) say(`Last brief: ${ago(marks.at)}.`);
+  if (gh.mode === 'git') say('Git mode: the board comes from a local checkout; GitHub issues are not available, so "Your work" is from the board only and `ptt issue …` updates the board, not the issue.');
   const seenNow = {};
   // Role card and protocol always in full: every session (and every /clear or compaction) starts with an empty
   // context. --short skips unchanged ones, for a re-check within a session.
@@ -801,6 +829,7 @@ async function briefCmd(cfg, args) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  if (args.git) process.env.PTT_GIT = path.resolve(args.git);
   const [cmd, sub, ...rest] = args._;
   const cfg = loadConfig();
 
