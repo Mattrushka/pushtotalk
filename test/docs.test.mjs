@@ -5,6 +5,7 @@ import { GitHubApi, initSpace } from '../core/ptt.js';
 import {
   docPath, roleCardPath, isProtectedDoc, listDocs, readDoc, writeDoc, proposeDocs, lastChange, appendDecision,
   decisionLines, decisionLine, signOff, DECISIONS, PROTOCOL, normalizeEntries, entryLine, recordEntries, FACTS, FACTS_HEADER,
+  waitingForOf, waitingEntries, setEntryStatus, parseEntryId, confirmEntries, correctEntry,
 } from '../core/docs.js';
 import { renderMarkdown } from '../core/markdown.js';
 import { issueThreads, isStale, overview, myWork } from '../core/issues.js';
@@ -142,6 +143,58 @@ test('recordEntries: one commit for both files, existing text kept, retried when
   ]);
   assert.equal((await readDoc(ann, space, FACTS)).text, `${FACTS_HEADER}- **2026-12-05** A fact · recorded by agent:ann\n`);
   await assert.rejects(recordEntries(ann, space, []), /Nothing to record/);
+});
+
+test('two-step: who an entry waits for, finding and changing waiting lines by id', () => {
+  const people = ['ann', 'ben'];
+  assert.equal(waitingForOf({ by: 'ben', confirmedBy: 'ann' }, people), 'ben', 'confirmed by someone else: waits for ben');
+  assert.equal(waitingForOf({ by: 'Ben', confirmedBy: 'ben' }, people), null, 'ben confirmed it himself');
+  assert.equal(waitingForOf({ by: 'ben' }, people), 'ben', 'not confirmed by anyone: waits too');
+  assert.equal(waitingForOf({ by: 'agent:ben' }, people), null, 'agent conventions wait for nobody');
+  assert.equal(waitingForOf({ by: null }, people), null);
+  assert.equal(waitingForOf({ by: 'carl' }, people), null, 'only people of the space');
+  assert.equal(entryLine({ kind: 'fact', text: 'X', by: 'ben', date: '2026-12-01', waitingFor: 'ben' }), '- **2026-12-01** ben: X · waiting for ben');
+
+  const text = '# Decisions\n\n- **2026-12-01** ben: A · waiting for ben\n- **2026-12-02** ann: B · waiting for benjamin\nnot an entry · waiting for ben\n- **2026-12-03** ben: [ui] [web] C · waiting for ben · note\n';
+  assert.deepEqual(waitingEntries({ D: text, F: null }, 'ben').map((w) => w.id), ['D1', 'D3'], '"benjamin" is not "ben"');
+  assert.deepEqual(waitingEntries({ D: null, F: text }, 'BEN').map((w) => `${w.kind} ${w.id}`), ['fact F1', 'fact F3']);
+  const next = setEntryStatus(text, 3, 'ben', 'confirmed by ben 2026-12-20');
+  assert.ok(next.includes('C · confirmed by ben 2026-12-20 · note\n') && next.includes('A · waiting for ben\n'), next);
+  assert.throws(() => setEntryStatus(text, 2, 'ben', 'x', 'D2'), /D2 isn't waiting for ben/);
+  assert.throws(() => setEntryStatus(text, 9, 'ben', 'x', 'D9'), /There is no entry D9/);
+  assert.deepEqual(parseEntryId(' f12 '), { letter: 'F', path: FACTS, n: 12 });
+  assert.throws(() => parseEntryId('12'), /isn't an entry id/);
+});
+
+test('confirmEntries / correctEntry: one commit each, retried when someone commits in between, tags carried over', async () => {
+  const { gh, ann, ben, space } = await setup();
+  const entries = normalizeEntries([
+    { kind: 'decision', text: 'Ship on Mondays', by: 'ben', date: '2026-12-04', tags: ['release', 'web'], confirmedBy: 'ann', confirmedAt: '2026-12-20' },
+    { kind: 'fact', text: 'Staging resets nightly', by: 'ben', date: '2026-12-05', confirmedBy: 'ann', confirmedAt: '2026-12-20' },
+  ]).map((e) => ({ ...e, waitingFor: waitingForOf(e, ['ann', 'ben']) }));
+  await recordEntries(ann, space, entries, { recordedBy: 'agent:ann' });
+  let raced = false;
+  const racy = Object.create(ben);
+  racy.patch = async (p, body) => {
+    if (!raced) { raced = true; await appendDecision(ann, space, { text: 'Meanwhile', by: 'ann', date: '2026-12-06' }); }
+    return ben.patch(p, body);
+  };
+  const c = await confirmEntries(racy, space, 'all', { name: 'ben', date: '2026-12-21' });
+  assert.ok(raced);
+  assert.deepEqual(c.lines.map((w) => w.id), ['D1', 'F1']);
+  const repo = gh.repos.get('ann-gh/board');
+  assert.equal(repo.refs.get('refs/heads/main'), c.commit);
+  const dec = (await readDoc(ann, space, DECISIONS)).text;
+  assert.ok(dec.includes('Ship on Mondays. (No reason given.) · recorded by agent:ann · confirmed by ann 2026-12-20 · confirmed by ben 2026-12-21\n') && dec.includes('ann: Meanwhile'), dec);
+  await assert.rejects(confirmEntries(ben, space, 'all', { name: 'ben', date: '2026-12-21' }), /Nothing is waiting for ben/);
+
+  await appendDecision(ann, space, { text: 'Logo in mint', by: 'ben', date: '2026-12-07', tags: ['brand'], waitingFor: 'ben' });
+  await assert.rejects(correctEntry(ben, space, 'D1', { text: 'x', name: 'ben', date: '2026-12-21' }), /D1 isn't waiting for ben/);
+  const r = await correctEntry(ben, space, 'd3', { text: 'Logo in mint on dark, ink on light', name: 'ben', date: '2026-12-21', recordedBy: 'agent:ben' });
+  assert.equal(r.id, 'D4');
+  const lines = decisionLines((await readDoc(ann, space, DECISIONS)).text);
+  assert.ok(lines[2].endsWith('Logo in mint · corrected by ben 2026-12-21, see D4'), lines[2]);
+  assert.equal(lines[3], '- **2026-12-21** ben: [brand] Logo in mint on dark, ink on light. (No reason given.) · source: corrects D3 · recorded by agent:ben · confirmed by ben 2026-12-21');
 });
 
 test('markdown: structure renders, everything else is escaped, only safe links', () => {

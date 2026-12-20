@@ -192,9 +192,9 @@ test('record --pending keeps distilled entries local; brief shows them first; co
   const brief = ok(await ptt('ann-gh/agent:ann', ['brief', '--peek']));
   const at = brief.indexOf("## Waiting for ann's OK: 3 entries");
   assert.ok(at > 0 && at < brief.indexOf('## Your role card'), 'the queue comes before the rules');
-  assert.ok(brief.includes('1. Decision · 2026-12-04 · ann · [release]\n   Weekly release on Mondays Why: support is staffed on Mondays (#2)'), brief);
-  assert.ok(brief.includes("2. Decision · 2026-11-27 · ann\n   Changelog stays in English only (No reason given.) (source: Ann's session)"), brief);
-  assert.ok(brief.includes('3. Fact · 2026-11-30 · ben · [release]\n   The staging server resets every night (via agent:ben)'), brief);
+  assert.ok(brief.includes('1. Decision · 2026-12-04 · ann · [release]\n   Weekly release on Mondays Why: support is staffed on Mondays · #2'), brief);
+  assert.ok(brief.includes("2. Decision · 2026-11-27 · ann\n   Changelog stays in English only (No reason given.) · source: Ann's session"), brief);
+  assert.ok(brief.includes('3. Fact · 2026-11-30 · ben · [release]\n   The staging server resets every night · via agent:ben\n   → once confirmed, it also waits for ben\'s OK'), brief);
 
   assert.ok(/Dropped 2; nothing was shared\. 2 still waiting/.test(ok(await ptt('ann-gh/agent:ann', ['pending', 'drop', '2']))));
   const missing = await ptt('ann-gh/agent:ann', ['pending', 'confirm', '2']);
@@ -229,6 +229,55 @@ test('record without --pending: straight in (e.g. from public issue comments), w
   assert.ok(/carry no human confirmation/.test(unconfirmed), 'an agent is reminded of --pending');
   const facts = (await readDoc(annApi, space, 'kb/facts.md')).text;
   assert.ok(/- \*\*\d{4}-\d\d-\d\d\*\* Deploys are manual · recorded by agent:ben\n$/.test(facts), facts);
+});
+
+test('two-step: an entry about someone else waits for them; their brief shows it; they confirm or correct it', async () => {
+  const date = new Date().toISOString().slice(0, 10);
+  // from the first record test: ann confirmed ben's staging fact, so it waits for ben
+  let facts = (await readDoc(annApi, space, 'kb/facts.md')).text;
+  assert.ok(/The staging server resets every night · via agent:ben · recorded by agent:ann · confirmed by ann \d{4}-\d\d-\d\d · waiting for ben\n/.test(facts), facts);
+  // ann's agent records a decision ben made: waits for ben, too
+  const said = ok(await ptt('ann-gh/agent:ann', ['decide', 'Release notes go out on Tuesdays', '--by', 'ben']));
+  assert.ok(/waits for ben's OK/.test(said), said);
+  // and a decision ann made herself doesn't wait
+  ok(await ptt('ann-gh/agent:ann', ['decide', 'Ann reviews the release notes', '--by', 'ann']));
+  const own = (await readDoc(annApi, space, DECISIONS)).text;
+  assert.ok(/Ann reviews the release notes · \[board\]\([^)]+\) · recorded by agent:ann\n$/.test(own), own);
+  const dIds = own.split('\n').filter((l) => l.startsWith('- '));
+  const dId = `D${dIds.findIndex((l) => l.includes('Release notes go out on Tuesdays')) + 1}`;
+
+  const annBrief = ok(await ptt('ann-gh/agent:ann', ['brief', '--peek']));
+  assert.ok(!annBrief.includes('waiting for ann'), "ann's brief doesn't list ben's entries");
+  const brief = ok(await ptt('ben-gh/agent:ben', ['brief', '--peek']));
+  const at = brief.indexOf("## Recorded about ben, waiting for ben's OK: 2 entries");
+  assert.ok(at > 0 && at < brief.indexOf('## Your role card'), brief);
+  assert.ok(brief.includes(`${dId}. **${date}** ben: Release notes go out on Tuesdays`), brief);
+  assert.ok(/\nF1\. \*\*2026-11-30\*\* ben: \[release\] The staging server resets every night/.test(brief), brief);
+  const json = JSON.parse(ok(await ptt('ben-gh/agent:ben', ['brief', '--peek', '--json'])));
+  assert.deepEqual(json.waiting.map((w) => w.id), [dId, 'F1']);
+
+  // only entries waiting for ben, and only valid ids
+  assert.ok(/isn't waiting for ann/.test((await ptt('ann-gh/agent:ann', ['confirm', 'F1'])).stderr));
+  assert.ok(/isn't an entry id/.test((await ptt('ben-gh/agent:ben', ['confirm', 'X1'])).stderr));
+
+  const head = () => gh.repos.get('ann-gh/board').refs.get('refs/heads/main');
+  const head0 = head();
+  const confirmed = ok(await ptt('ben-gh/agent:ben', ['confirm', 'F1']));
+  assert.ok(/ben confirmed F1/.test(confirmed), confirmed);
+  facts = (await readDoc(annApi, space, 'kb/facts.md')).text;
+  assert.ok(facts.includes(`The staging server resets every night · via agent:ben · recorded by agent:ann · confirmed by ann ${date} · confirmed by ben ${date}\n`), facts);
+  assert.equal(gh.repos.get('ann-gh/board').objects.get(head()).parents[0], head0, 'one commit');
+
+  const corrected = ok(await ptt('ben-gh/agent:ben', ['correct', dId, 'Release notes go out on Wednesdays', '--why', 'Tuesday is the release itself']));
+  const nId = `D${dIds.length + 1}`;
+  assert.ok(new RegExp(`ben corrected ${dId}; the correction is ${nId}`).test(corrected), corrected);
+  const dec = (await readDoc(annApi, space, DECISIONS)).text;
+  assert.ok(dec.includes(`Release notes go out on Tuesdays · [board]`) && new RegExp(`recorded by agent:ann · corrected by ben ${date}, see ${nId}\\n`).test(dec), dec);
+  assert.ok(dec.endsWith(`- **${date}** ben: Release notes go out on Wednesdays. Why: Tuesday is the release itself. · source: corrects ${dId} · recorded by agent:ben · confirmed by ben ${date}\n`), dec);
+  const { messages } = await new ChannelWatcher(annApi, space, 'context').poll();
+  assert.ok(messages.some((m) => /ben confirmed 1 entry/.test(m.text)) && messages.some((m) => new RegExp(`ben corrected ${dId} \\(now ${nId}\\)`).test(m.text)));
+  assert.ok(!ok(await ptt('ben-gh/agent:ben', ['brief', '--peek'])).includes('## Recorded about ben'), 'nothing left waiting');
+  assert.ok(/Nothing is waiting for ben/.test((await ptt('ben-gh/agent:ben', ['confirm', 'all'])).stderr));
 });
 
 // ---------------------------------------------------------------------------

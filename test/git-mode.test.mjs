@@ -133,7 +133,13 @@ test('record --pending + pending confirm work through the checkout: one pushed c
   assert.equal(git(bare, 'rev-parse', 'main~1').trim(), before, 'one commit on main');
   const dec = git(bare, 'show', 'main:docs/decisions.md');
   assert.ok(dec.startsWith('# Decisions\n\n- **2026-12-01** ann: Issues are the source of truth.\n- **2026-12-04** ann: Weekly release on Mondays. Why: support is staffed on Mondays. · recorded by agent:ann · confirmed by ann '), dec);
-  assert.ok(git(bare, 'show', 'main:docs/kb/facts.md').includes('- **2026-11-30** ben: The staging server resets every night · recorded by agent:ann · confirmed by ann'));
+  assert.ok(/- \*\*2026-11-30\*\* ben: The staging server resets every night · recorded by agent:ann · confirmed by ann \S+ · waiting for ben\n/.test(git(bare, 'show', 'main:docs/kb/facts.md')));
+  // ben's cloud agent sees it in the brief and confirms it, through its own checkout
+  assert.ok(ok(await ptt(benCloud, 'ben-gh', 'agent:ben', ['brief', '--peek'])).stdout.includes("## Recorded about ben, waiting for ben's OK: 1 entry"));
+  const mid = git(bare, 'rev-parse', 'main').trim();
+  assert.match(ok(await ptt(benCloud, 'ben-gh', 'agent:ben', ['confirm', 'F1'])).stdout, /ben confirmed F1/);
+  assert.equal(git(bare, 'rev-parse', 'main~1').trim(), mid, 'one more commit on main');
+  assert.match(git(bare, 'show', 'main:docs/kb/facts.md'), /confirmed by ann \S+ · confirmed by ben \S+\n/);
 });
 
 test('issue claim posts on the board only, says so, and exits 0', async () => {

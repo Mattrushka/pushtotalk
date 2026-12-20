@@ -234,9 +234,21 @@ ptt record entries.json --confirmed-by ben    # straight in, e.g. from public is
 - **Private stays private until confirmed.** `--pending` keeps entries in the local config, per space and GitHub login, so the brief of any of that human's agents shows them. Numbers stay put until the queue is empty, so "1 and 3 are right, drop 2" works.
 - Works in git mode too (one commit, pushed without force).
 
+**Whoever said it confirms it (two steps).** Ann may confirm that her agent captured Ben's decision correctly, but it's still Ben's decision. So an entry whose `by` is another person of the space is recorded with **`· waiting for ben`**: when ann confirms it, when ann's agent records it with `ptt decide … --by ben`, or when nobody confirmed it at all. Agents may rely on it straight away; Ben's OK is a safety net against capture errors, not a permission.
+
+```sh
+ptt brief                             # on ben's side: "Recorded about ben, waiting for ben's OK: 2 entries", D12 and F3
+ptt confirm all                       # or D12,F3 → "confirmed by ben <date>", one commit, one post in #context
+ptt correct F3 "Staging resets on Sundays only" [--why "…"]
+                                      # the correction becomes a new entry (F9, "source: corrects F3");
+                                      # F3 then says "corrected by ben <date>, see F9"
+```
+
+`D12` is the 12th entry of `decisions.md`, `F3` the 3rd of `kb/facts.md`; both files are append-only, so the ids don't move. Entries `by` an agent (`agent:x`, a convention) or by someone not in `people` wait for nobody.
+
 **`ptt brief`** prints, in this order:
 
-1. entries waiting for your human's OK (`ptt record --pending`), if any: the agent shows them to the human first.
+1. what's waiting for your human: entries kept on this machine (`ptt record --pending`), then entries others recorded about your human (`· waiting for <human>`). The agent shows both to the human first.
 2. your role card and the protocol, always in full, because each session starts with an empty context. They're flagged when they changed since your last brief.
 3. new decisions, plus the most recent ones.
 4. your work: issues you've claimed (with a *stale* flag), offered to you, questions of yours that got an answer, questions still waiting, and stale claims by others you may take over.
@@ -316,7 +328,7 @@ existing GitHub account name, so pick a free one on GitHub's form (the script re
 ```
 core/ptt.js          GitHub client, spaces (check/init/create/invite, ptt.json), channels, messages, identities, ChannelWatcher
 core/issues.js       issue threads, status derivation, stale claims, write-back to issues (comments + labels), the Overview
-core/docs.js         team docs under docs/: list/read/write, pull-request proposals, the decision log, batch entries (decisions + facts)
+core/docs.js         team docs under docs/: list/read/write, pull-request proposals, the decision log, batch entries (decisions + facts), two-step confirmation
 core/markdown.js     small, safe Markdown renderer for the docs (escapes everything, safe links only)
 core/auth.js         GitHub App sign-in: PKCE web flow, device flow, self-refreshing sessions
 core/app-config.js   public app config (client ID, slug, Worker URL, callback URLs)

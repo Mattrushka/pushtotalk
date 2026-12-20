@@ -161,7 +161,7 @@ const issueRef = (issue) => (String(issue).includes('#') ? String(issue) : `#${S
  */
 export function decisionLine({
   text, by = null, date, issue = null, link = null, recordedBy = null,
-  tags = [], why, source = null, via = null, confirmedBy = null, confirmedAt = null,
+  tags = [], why, source = null, via = null, confirmedBy = null, confirmedAt = null, waitingFor = null,
 }) {
   let body = oneLine(text);
   if (why !== undefined) body = `${endStop(body)} ${why ? `Why: ${endStop(oneLine(why))}` : '(No reason given.)'}`;
@@ -172,6 +172,7 @@ export function decisionLine({
     link ? `[board](${link})` : null,
     recordedBy && (!by || recordedBy.toLowerCase() !== String(by).toLowerCase()) ? `recorded by ${recordedBy}` : null,
     confirmedBy ? `confirmed by ${confirmedBy}${confirmedAt ? ` ${confirmedAt}` : ''}` : null,
+    waitingFor ? `waiting for ${waitingFor}` : null,
   ].filter(Boolean);
   const tagText = (tags || []).length ? `${tags.map((t) => `[${t}]`).join(' ')} ` : '';
   return `- **${date}** ${by ? `${by}: ` : ''}${tagText}${body}${refs.length ? ` · ${refs.join(' · ')}` : ''}`;
@@ -238,7 +239,6 @@ export const entryLine = (e, { recordedBy = null } = {}) => decisionLine({ ...e,
  * between, it reads again and retries. Existing text is kept as it is. Returns { commit, decisions, facts, paths }.
  */
 export async function recordEntries(api, space, entries, { recordedBy = null, message } = {}) {
-  const base = repoPath(space);
   const lines = { decision: [], fact: [] };
   for (const e of entries) lines[e.kind].push(entryLine(e, { recordedBy }));
   const targets = [
@@ -248,29 +248,135 @@ export async function recordEntries(api, space, entries, { recordedBy = null, me
   if (!targets.length) throw new Error('Nothing to record.');
   const counts = [lines.decision.length && `${lines.decision.length} decision${lines.decision.length === 1 ? '' : 's'}`,
     lines.fact.length && `${lines.fact.length} fact${lines.fact.length === 1 ? '' : 's'}`].filter(Boolean).join(' and ');
+  const res = await commitAtHead(api, space, targets.map((t) => t.path), (cur) => targets.map((t) => ({
+    path: t.path, text: `${cur[t.path] === null ? t.header : cur[t.path].replace(/\s*$/, '\n')}${t.add.join('\n')}\n`,
+  })), { message: message || `docs: record ${counts}` });
+  return { commit: res.commit, decisions: lines.decision, facts: lines.fact, paths: targets.map((t) => t.path), counts };
+}
+
+/**
+ * One commit on the default branch, built from the files as they are at the head: build(cur) gets
+ * { path: text|null } and returns [{ path, text }]. If someone committed in between (the fast-forward is refused),
+ * it reads again and builds again, up to three times. Returns { commit, files }.
+ */
+export async function commitAtHead(api, space, paths, build, { message }) {
+  const base = repoPath(space);
   const branch = (await api.get(base)).default_branch;
   for (let attempt = 0; ; attempt++) {
     const head = (await api.get(`${base}/git/ref/heads/${encodeURIComponent(branch)}`)).object.sha;
     const commit = await api.get(`${base}/git/commits/${head}`);
     const tree = await api.get(`${base}/git/trees/${head}?recursive=1`);
     const blobOf = new Map((tree.tree || []).filter((t) => t.type === 'blob').map((t) => [t.path, t.sha]));
-    const entriesOut = [];
-    for (const t of targets) {
-      const cur = blobOf.has(t.path) ? decode((await api.get(`${base}/git/blobs/${blobOf.get(t.path)}`)).content || '') : null;
-      const text = `${cur === null ? t.header : cur.replace(/\s*$/, '\n')}${t.add.join('\n')}\n`;
-      const blob = await api.post(`${base}/git/blobs`, { content: utf8ToBase64(text), encoding: 'base64' });
-      entriesOut.push({ path: t.path, mode: '100644', type: 'blob', sha: blob.sha });
+    const cur = {};
+    for (const p of paths) cur[p] = blobOf.has(p) ? decode((await api.get(`${base}/git/blobs/${blobOf.get(p)}`)).content || '') : null;
+    const files = build(cur);
+    if (!files.length) throw new Error('Nothing to change.');
+    const out = [];
+    for (const f of files) {
+      const blob = await api.post(`${base}/git/blobs`, { content: utf8ToBase64(f.text), encoding: 'base64' });
+      out.push({ path: f.path, mode: '100644', type: 'blob', sha: blob.sha });
     }
-    const newTree = await api.post(`${base}/git/trees`, { base_tree: commit.tree.sha, tree: entriesOut });
-    const next = await api.post(`${base}/git/commits`, { message: message || `docs: record ${counts}`, tree: newTree.sha, parents: [head] });
+    const newTree = await api.post(`${base}/git/trees`, { base_tree: commit.tree.sha, tree: out });
+    const next = await api.post(`${base}/git/commits`, { message, tree: newTree.sha, parents: [head] });
     try {
       await api.patch(`${base}/git/refs/heads/${encodeURIComponent(branch)}`, { sha: next.sha, force: false });
     } catch (e) {
       if ((e.status === 422 || e.status === 409) && attempt < 2) continue; // someone committed meanwhile: read again
       throw e;
     }
-    return { commit: next.sha, decisions: lines.decision, facts: lines.fact, paths: targets.map((t) => t.path), counts };
+    return { commit: next.sha, files };
   }
+}
+
+// ---------------------------------------------------------------------------
+// Two-step confirmation: an entry someone else said or decided waits for that person ("· waiting for ben")
+// ---------------------------------------------------------------------------
+
+/** Entry ids: D12 = the 12th entry ("- " line) of decisions.md, F3 = the 3rd of kb/facts.md. Both files are append-only. */
+export const ENTRY_FILES = { D: DECISIONS, F: FACTS };
+const reEsc = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const waitRe = (name) => new RegExp(` · waiting for ${reEsc(name)}(?= · |$)`, 'i');
+
+/** Who has to confirm an entry: its `by`, if that's a person of the space and not the one who confirmed it. */
+export function waitingForOf(entry, people) {
+  const by = entry.by ? String(entry.by).toLowerCase() : null;
+  if (!by || !(people || []).map((p) => String(p).toLowerCase()).includes(by)) return null;
+  return entry.confirmedBy && String(entry.confirmedBy).toLowerCase() === by ? null : entry.by;
+}
+
+/** The entries waiting for `name`: [{ id: "D12", kind, n, line }], decisions first. texts = { D: text|null, F: text|null }. */
+export function waitingEntries(texts, name) {
+  const out = [];
+  for (const [letter, kind] of [['D', 'decision'], ['F', 'fact']]) {
+    decisionLines(texts[letter]).forEach((line, i) => {
+      if (waitRe(name).test(line)) out.push({ id: `${letter}${i + 1}`, kind, n: i + 1, line });
+    });
+  }
+  return out;
+}
+
+/** "d12" / "F3" → { letter, path, n } (validated). */
+export function parseEntryId(id) {
+  const m = /^([DF])(\d+)$/i.exec(String(id || '').trim());
+  if (!m) throw new Error(`"${id}" isn't an entry id. Use D<n> for decisions.md, F<n> for kb/facts.md (as \`ptt brief\` lists them).`);
+  const letter = m[1].toUpperCase();
+  return { letter, path: ENTRY_FILES[letter], n: Number(m[2]) };
+}
+
+/** Replaces " · waiting for <name>" on the n-th entry line with " · <status>". Throws if that entry isn't waiting for name. */
+export function setEntryStatus(text, n, name, status, id = `#${n}`) {
+  let seen = 0;
+  let done = false;
+  const lines = String(text || '').split('\n').map((l) => {
+    if (!/^- /.test(l) || ++seen !== n) return l;
+    if (!waitRe(name).test(l)) throw new Error(`${id} isn't waiting for ${name}.`);
+    done = true;
+    return l.replace(waitRe(name), ` · ${status}`);
+  });
+  if (!done) throw new Error(`There is no entry ${id}.`);
+  return lines.join('\n');
+}
+
+/** `name` confirms entries waiting for them: one commit. ids = ["D12", "F3"] or "all". Returns { commit, lines }. */
+export async function confirmEntries(api, space, ids, { name, date, message }) {
+  const paths = [DECISIONS, FACTS];
+  let confirmed = [];
+  const res = await commitAtHead(api, space, paths, (cur) => {
+    const waiting = waitingEntries({ D: cur[DECISIONS], F: cur[FACTS] }, name);
+    const pick = ids === 'all' ? waiting : ids.map((id) => {
+      const { letter, n } = parseEntryId(id);
+      const hit = waiting.find((w) => w.id === `${letter}${n}`);
+      if (!hit) throw new Error(`${letter}${n} isn't waiting for ${name}.`);
+      return hit;
+    });
+    if (!pick.length) throw new Error(`Nothing is waiting for ${name}.`);
+    const next = { D: cur[DECISIONS], F: cur[FACTS] };
+    for (const w of pick) next[w.id[0]] = setEntryStatus(next[w.id[0]], w.n, name, `confirmed by ${name} ${date}`, w.id);
+    confirmed = pick;
+    return ['D', 'F'].filter((l) => pick.some((w) => w.id[0] === l)).map((l) => ({ path: ENTRY_FILES[l], text: next[l] }));
+  }, { message: message || `docs: ${name} confirms entries` });
+  return { commit: res.commit, lines: confirmed };
+}
+
+/**
+ * `name` corrects an entry waiting for them: the correction becomes a new entry (same kind and tags, by name, confirmed
+ * by name, "source: corrects D12"), and the old line says "corrected by <name> <date>, see D25". One commit.
+ */
+export async function correctEntry(api, space, id, { text, why = null, name, date, recordedBy = null, message }) {
+  const { letter, path, n } = parseEntryId(id);
+  let result = null;
+  const res = await commitAtHead(api, space, [path], (cur) => {
+    const old = waitingEntries({ D: letter === 'D' ? cur[path] : null, F: letter === 'F' ? cur[path] : null }, name).find((w) => w.n === n);
+    if (!old) throw new Error(`${letter}${n} isn't waiting for ${name}.`);
+    const tags = [...old.line.matchAll(/(?:^- \*\*[\d-]+\*\* (?:[^:\s]+: )?|\] )\[([a-z0-9-]+)\]/g)].map((m) => m[1]);
+    const [entry] = normalizeEntries([{ kind: old.kind, text, why, by: name, date, tags, source: `corrects ${letter}${n}`, confirmedBy: name, confirmedAt: date }], { today: date });
+    const newId = `${letter}${decisionLines(cur[path]).length + 1}`;
+    const marked = setEntryStatus(cur[path], n, name, `corrected by ${name} ${date}, see ${newId}`, `${letter}${n}`);
+    const line = entryLine(entry, { recordedBy });
+    result = { id: newId, line, old: old.line };
+    return [{ path, text: `${marked.replace(/\s*$/, '\n')}${line}\n` }];
+  }, { message: message || `docs: ${name} corrects ${letter}${n}` });
+  return { commit: res.commit, ...result };
 }
 
 /** Appends a decision to docs/decisions.md (creates it), retrying once if someone else appended meanwhile. */

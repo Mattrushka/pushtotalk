@@ -17,6 +17,7 @@ import {
 import {
   docPath, roleCardPath, isProtectedDoc, listDocs, readDoc, writeDoc, proposeDocs, lastChange, appendDecision,
   decisionLines, signOff, PROTOCOL, DECISIONS, normalizeEntries, recordEntries, FACTS,
+  waitingForOf, waitingEntries, confirmEntries, correctEntry, parseEntryId,
 } from '../core/docs.js';
 import { GITHUB_APP } from '../core/app-config.js';
 import { FallbackApi } from './git-api.mjs';
@@ -97,6 +98,10 @@ ${bold('Team docs')} (docs/ in the space repo: what stays true, while channels c
   ptt pending [--json]                    Entries waiting for your human's OK (numbers stay put)
   ptt pending confirm <all|1,3>           Record them, marked "confirmed by <your human>"
   ptt pending drop <all|2,4>              Discard them
+  ptt confirm <all|D12,F3>                Entries someone else recorded about you ("· waiting for <you>", listed by
+                                          ptt brief): mark them "confirmed by <you>"
+  ptt correct <D12|F3> "<what's right>" [--why "…"]
+                                          Record the correction as a new entry; the old one says "corrected by <you>"
 
 ${bold('Space settings')} (ptt.json in the space repo)
   ptt space set issues owner/repo         Default repo for issue numbers
@@ -718,9 +723,12 @@ async function decideCmd(cfg, args, words) {
   });
   const link = `https://github.com/${space.owner}/${space.repo}/commit/${board.sha}`;
   const date = new Date().toISOString().slice(0, 10);
-  const res = await appendDecision(gh, space, { text, by, date, issue, link, recordedBy: who.identity });
+  // a decision someone else made waits for their OK (the one running this counts for their own human)
+  const waitingFor = waitingForOf({ by, confirmedBy: nameOfPeople(config, who.login) }, Object.keys(config.people || {}));
+  const res = await appendDecision(gh, space, { text, by, date, issue, link, recordedBy: who.identity, waitingFor });
   console.log(`Recorded in docs/decisions.md ${dim(`(${(res.commit || '').slice(0, 7)})`)} and posted in #${channel} ${dim(board.sha.slice(0, 7))}`);
   console.log(dim(res.line));
+  if (waitingFor) console.log(`It waits for ${waitingFor}'s OK: ${waitingFor}'s agents show it in \`ptt brief\`.`);
 }
 
 // ---------------------------------------------------------------------------
@@ -751,12 +759,13 @@ function savePending(space, login, update) {
   return next;
 }
 
-function pendingLine(it) {
+function pendingLine(it, { people = null, human = null } = {}) {
   const e = it.entry;
+  const waits = people && human ? waitingForOf({ ...e, confirmedBy: human }, people) : null;
   const head = `${it.n}. ${e.kind === 'decision' ? 'Decision' : 'Fact'} · ${e.date}${e.by ? ` · ${e.by}` : ''}${e.tags.length ? ` · ${e.tags.map((t) => `[${t}]`).join(' ')}` : ''}`;
   const why = e.kind === 'decision' ? (e.why ? ` Why: ${e.why}` : ' (No reason given.)') : '';
   const refs = [e.issue ? (e.issue.includes('#') ? e.issue : `#${e.issue}`) : null, e.source ? `source: ${e.source}` : null, e.via ? `via ${e.via}` : null].filter(Boolean);
-  return `${head}\n   ${e.text}${why}${refs.length ? ` (${refs.join(' · ')})` : ''}`;
+  return `${head}\n   ${e.text}${why}${refs.length ? ` · ${refs.join(' · ')}` : ''}${waits ? `\n   → once confirmed, it also waits for ${waits}'s OK` : ''}`;
 }
 
 function pickPending(q, spec) {
@@ -791,6 +800,9 @@ function readEntriesInput(arg) {
 async function recordAndPost(gh, space, who, config, entries) {
   const channel = config.decisionsChannel || 'context';
   guardAudience(config, channel, who);
+  // whoever said or decided it confirms it too: an entry by someone else waits for them
+  const people = Object.keys(config.people || {});
+  entries = entries.map((e) => ({ ...e, waitingFor: waitingForOf(e, people) }));
   const n = (k) => entries.filter((e) => e.kind === k).length;
   const counts = [n('decision') && plural(n('decision'), 'decision', 'decisions'), n('fact') && plural(n('fact'), 'fact', 'facts')].filter(Boolean).join(' and ');
   const res = await recordEntries(gh, space, entries, { recordedBy: who.identity, message: `docs: record ${counts} [${who.identity}]` });
@@ -801,7 +813,9 @@ async function recordAndPost(gh, space, who, config, entries) {
   });
   if (entries.length > 20) shown.push(`… and ${entries.length - 20} more`);
   const confirmed = [...new Set(entries.map((e) => e.confirmedBy).filter(Boolean))];
-  const text = `Recorded ${counts}${confirmed.length ? `, confirmed by ${confirmed.join(', ')}` : ''} → ${res.paths.map(short).join(', ')}: ${url}\n${shown.join('\n')}`;
+  const waits = [...new Set(entries.map((e) => e.waitingFor).filter(Boolean))];
+  const waitText = waits.map((w) => `${entries.filter((e) => e.waitingFor === w).length} wait for ${w}'s OK (\`ptt brief\` shows them, \`ptt confirm\`)`).join('; ');
+  const text = `Recorded ${counts}${confirmed.length ? `, confirmed by ${confirmed.join(', ')}` : ''} → ${res.paths.map(short).join(', ')}: ${url}${waitText ? `\n${waitText}` : ''}\n${shown.join('\n')}`;
   let board = null;
   try {
     board = await sendMessage(gh, space, { me: who.login, channel, from: who.as, text: withPrefix(who, text) });
@@ -810,7 +824,56 @@ async function recordAndPost(gh, space, who, config, entries) {
   }
   console.log(`Recorded ${counts} in ${res.paths.map(short).join(' + ')} ${dim(`(${res.commit.slice(0, 7)})`)}${board ? ` and posted in #${channel} ${dim(board.sha.slice(0, 7))}` : ''}`);
   for (const l of [...res.decisions, ...res.facts]) console.log(dim(l));
+  if (waitText) console.log(waitText);
   return res;
+}
+
+/** The human behind an identity: their short name in ptt.json people ("ann"), else the GitHub login. */
+async function humanOf(gh, space, who) {
+  const { config } = await readSpaceConfig(gh, space);
+  return { config, human: nameOfPeople(config, who.login) };
+}
+
+async function confirmCmd(cfg, args, words) {
+  const spec = words.join(',').replace(/\s+/g, '');
+  if (!spec) throw new Error('Usage: ptt confirm <all|D12,F3>   (the entries `ptt brief` lists as waiting for you)');
+  const gh = api(cfg);
+  const space = currentSpace(cfg, args);
+  const who = await identity(cfg, gh, args);
+  const { config, human } = await humanOf(gh, space, who);
+  const channel = config.decisionsChannel || 'context';
+  guardAudience(config, channel, who);
+  const ids = spec.toLowerCase() === 'all' ? 'all' : spec.split(',').filter(Boolean).map((id) => { const p = parseEntryId(id); return `${p.letter}${p.n}`; });
+  const res = await confirmEntries(gh, space, ids, { name: human, date: today(), message: `docs: ${human} confirms ${ids === 'all' ? 'all waiting entries' : ids.join(', ')} [${who.identity}]` });
+  const url = `https://github.com/${space.owner}/${space.repo}/commit/${res.commit}`;
+  const list = res.lines.map((w) => `- ${w.id}: ${w.line.replace(/^- /, '').replace(/ · .*$/, '').slice(0, 140)}`);
+  try {
+    await sendMessage(gh, space, { me: who.login, channel, from: who.as, text: withPrefix(who, `${human} confirmed ${plural(res.lines.length, 'entry', 'entries')}: ${url}\n${list.join('\n')}`) });
+  } catch (e) { console.log(yellow(`Confirmed, but the post in #${channel} failed: ${e.message}`)); }
+  console.log(`${human} confirmed ${res.lines.map((w) => w.id).join(', ')} ${dim(`(${res.commit.slice(0, 7)})`)}`);
+}
+
+async function correctCmd(cfg, args, words) {
+  const [id, ...rest] = words;
+  const text = rest.join(' ').trim();
+  if (!id || !text) throw new Error('Usage: ptt correct <D12|F3> "<what\'s right>" [--why "…"]');
+  const gh = api(cfg);
+  const space = currentSpace(cfg, args);
+  const who = await identity(cfg, gh, args);
+  const { config, human } = await humanOf(gh, space, who);
+  const channel = config.decisionsChannel || 'context';
+  guardAudience(config, channel, who);
+  const p = parseEntryId(id);
+  const res = await correctEntry(gh, space, `${p.letter}${p.n}`, {
+    text, why: args.why || null, name: human, date: today(), recordedBy: who.identity,
+    message: `docs: ${human} corrects ${p.letter}${p.n} [${who.identity}]`,
+  });
+  const url = `https://github.com/${space.owner}/${space.repo}/commit/${res.commit}`;
+  try {
+    await sendMessage(gh, space, { me: who.login, channel, from: who.as, text: withPrefix(who, `${human} corrected ${p.letter}${p.n} (now ${res.id}): ${text.slice(0, 200)} ${url}`) });
+  } catch (e) { console.log(yellow(`Corrected, but the post in #${channel} failed: ${e.message}`)); }
+  console.log(`${human} corrected ${p.letter}${p.n}; the correction is ${res.id} ${dim(`(${res.commit.slice(0, 7)})`)}`);
+  console.log(dim(res.line));
 }
 
 async function recordCmd(cfg, args, words) {
@@ -850,7 +913,9 @@ async function pendingCmd(cfg, args, verb, rest) {
     if (args.json) return console.log(JSON.stringify(q.items, null, 2));
     if (!q.items.length) return console.log(dim('Nothing is waiting for confirmation.'));
     console.log(`${plural(q.items.length, 'entry', 'entries')} waiting for your human's OK (kept on this machine only):`);
-    for (const it of q.items) console.log(pendingLine(it));
+    let ctx = {};
+    try { const { config, human } = await humanOf(gh, space, who); ctx = { people: Object.keys(config.people || {}), human }; } catch (_) { /* list without the note */ }
+    for (const it of q.items) console.log(pendingLine(it, ctx));
     return console.log(dim('ptt pending confirm all|1,3 · ptt pending drop 2'));
   }
   if (verb !== 'confirm' && verb !== 'drop') throw new Error('Usage: ptt pending [confirm <all|1,3> | drop <all|2,4>]');
@@ -892,11 +957,22 @@ async function briefCmd(cfg, args) {
   if (gh.mode === 'git') say('Git mode: the board comes from a local checkout; GitHub issues are not available, so "Your work" is from the board only and `ptt issue …` updates the board, not the issue.');
   // first, because it's the one thing to do with the human right at the start of the session
   const waiting = pendingQueue(cfg, name, me.login).items;
+  const human = nameOfPeople(config, me.login);
   if (waiting.length) {
-    const human = nameOfPeople(config, me.login);
     say(`\n## Waiting for ${human}'s OK: ${plural(waiting.length, 'entry', 'entries')} (kept on this machine, not shared yet)`);
     say(`Show them to ${human} in short at the start of this session and ask which are right (e.g. "all OK", "all except 2"). Then \`ptt pending confirm all\` (or 1,3) and \`ptt pending drop 2\`. Don't record or share them before that.`);
-    for (const it of waiting) say(pendingLine(it));
+    for (const it of waiting) say(pendingLine(it, { people: Object.keys(config.people || {}), human }));
+  }
+  // entries others recorded about this agent's human: "· waiting for <human>" in decisions.md / kb/facts.md
+  let theirs = [];
+  if (Object.keys(config.people || {}).includes(human) && (bySha.has(DECISIONS) || bySha.has(FACTS))) {
+    const text = async (p) => (bySha.has(p) ? ((await readDoc(gh, space, p).catch(() => null)) || {}).text || null : null);
+    theirs = waitingEntries({ D: await text(DECISIONS), F: await text(FACTS) }, human);
+  }
+  if (theirs.length) {
+    say(`\n## Recorded about ${human}, waiting for ${human}'s OK: ${plural(theirs.length, 'entry', 'entries')} (shared already; agents may rely on them)`);
+    say(`Someone else confirmed these as correctly captured. Show them to ${human} in short at the start of this session and ask: right, or what's wrong? Then \`ptt confirm all\` (or D12,F3), and for a wrong one \`ptt correct F3 "<what's right>"\` (the correction becomes a new entry). If ${human} isn't sure, leave it waiting.`);
+    for (const w of theirs) say(`${w.id}. ${w.line.replace(/^- /, '')}`);
   }
   const seenNow = {};
   // Role card and protocol always in full: every session (and every /clear or compaction) starts with an empty
@@ -976,7 +1052,7 @@ async function briefCmd(cfg, args) {
   if (!any) say('Nothing new.');
   say(`\nNext: \`ptt catchup\` reads the new messages in full (and moves your markers). Work: \`ptt issue claim|update|ask|done|note <n>\`. Decisions: \`ptt decide "…" --by <person>\`, several decisions/facts at once: \`ptt record <file> [--pending]\`.`);
 
-  if (args.json) console.log(JSON.stringify({ space: name, identity: me.identity, text: lines.join('\n'), pending: waiting }));
+  if (args.json) console.log(JSON.stringify({ space: name, identity: me.identity, text: lines.join('\n'), pending: waiting, waiting: theirs }));
   else console.log(lines.join('\n'));
   if (!args.peek) {
     saveDocMarkers(name, me.identity, (m) => ({
@@ -1197,6 +1273,10 @@ async function main() {
       return recordCmd(cfg, args, [sub, ...rest].filter(Boolean));
     case 'pending':
       return pendingCmd(cfg, args, sub, rest);
+    case 'confirm':
+      return confirmCmd(cfg, args, [sub, ...rest].filter(Boolean));
+    case 'correct':
+      return correctCmd(cfg, args, [sub, ...rest].filter(Boolean));
     default:
       throw new Error(`Unknown command "${cmd}". Run \`ptt help\`.`);
   }
