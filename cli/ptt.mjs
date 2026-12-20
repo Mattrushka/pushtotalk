@@ -915,7 +915,9 @@ async function pendingCmd(cfg, args, verb, rest) {
   if (!verb || verb === 'list') {
     if (args.json) return console.log(JSON.stringify(q.items, null, 2));
     if (!q.items.length) return console.log(dim('Nothing is waiting for confirmation.'));
-    console.log(`${plural(q.items.length, 'entry', 'entries')} waiting for your human's OK (kept on this machine only):`);
+    const held = q.items.filter((it) => it.ok).length;
+    const open = q.items.length - held;
+    console.log(`${[open && `${plural(open, 'entry', 'entries')} waiting for your human's OK`, held && `${plural(held, 'entry', 'entries')} OK'd and held back`].filter(Boolean).join(', ')} (kept on this machine only):`);
     let ctx = {};
     try { const { config, human } = await humanOf(gh, space, who); ctx = { people: Object.keys(config.people || {}), human }; } catch (_) { /* list without the note */ }
     for (const it of q.items) console.log(pendingLine(it, ctx));
