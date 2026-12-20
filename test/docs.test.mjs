@@ -4,7 +4,7 @@ import { FakeGitHub } from './fake-github.mjs';
 import { GitHubApi, initSpace } from '../core/ptt.js';
 import {
   docPath, roleCardPath, isProtectedDoc, listDocs, readDoc, writeDoc, proposeDocs, lastChange, appendDecision,
-  decisionLines, decisionLine, signOff, DECISIONS, PROTOCOL,
+  decisionLines, decisionLine, signOff, DECISIONS, PROTOCOL, normalizeEntries, entryLine, recordEntries, FACTS, FACTS_HEADER,
 } from '../core/docs.js';
 import { renderMarkdown } from '../core/markdown.js';
 import { issueThreads, isStale, overview, myWork } from '../core/issues.js';
@@ -88,6 +88,60 @@ test('decisions: appended in order, header created, entries parsed', async () =>
     '- **2026-11-28** ben: #human is for humans only · #25 · [board](https://x/commit/1)',
   ]);
   assert.equal(decisionLine({ text: 'a\nb', by: 'ann', date: 'd', recordedBy: 'ann' }), '- **d** ann: a b');
+});
+
+test('entry lines: tags, a reason only when one was given, source, via, confirmation', () => {
+  const [d, nowhy, f] = normalizeEntries([
+    { kind: 'Decision', text: ' No dark mode\nfor now ', by: 'ben', date: '2026-12-03', why: "the palette isn't final", tags: ['Release', '[web]'], issue: '#28' },
+    { kind: 'decision', text: 'English only.', by: 'ann', date: '2026-11-27', source: "Ann's session", why: '  ' },
+    { kind: 'fact', text: 'Icons are licensed for print too', by: 'ben', via: 'agent:ben', issue: 'acme/product#5', confirmedBy: 'ann', confirmedAt: '2026-12-20' },
+  ], { today: '2026-12-20' });
+  assert.equal(entryLine(d, { recordedBy: 'agent:ann' }), "- **2026-12-03** ben: [release] [web] No dark mode for now. Why: the palette isn't final. · #28 · recorded by agent:ann");
+  assert.equal(entryLine(nowhy), "- **2026-11-27** ann: English only. (No reason given.) · source: Ann's session", 'a blank reason is no reason');
+  assert.equal(entryLine(f), '- **2026-12-20** ben: Icons are licensed for print too · acme/product#5 · via agent:ben · confirmed by ann 2026-12-20', 'facts get no "why" and default to today');
+  assert.equal(entryLine({ ...f, by: null, via: null, issue: null, confirmedBy: null }, { recordedBy: 'agent:ann' }), '- **2026-12-20** Icons are licensed for print too · recorded by agent:ann');
+});
+
+test('normalizeEntries refuses what would make a misleading entry, naming the entry', () => {
+  const bad = (e, re) => assert.throws(() => normalizeEntries(e), re);
+  bad({}, /JSON array/);
+  bad([], /No entries/);
+  bad([{ kind: 'note', text: 'x' }], /Entry 1: "kind" must be/);
+  bad([{ kind: 'fact', text: 'ok' }, { kind: 'decision', text: 'who?' }], /Entry 2: a decision needs "by"/);
+  bad([{ kind: 'fact', text: ' ' }], /"text" is empty/);
+  bad([{ kind: 'fact', text: 'x', date: '4.12.2026' }], /YYYY-MM-DD/);
+  bad([{ kind: 'fact', text: 'x', tags: ['two words'] }], /tag "two words"/);
+  bad([{ kind: 'fact', text: 'x', by: 'Ann Example' }], /short name/);
+  bad([{ kind: 'fact', text: 'x', issue: 'soon' }], /"issue" should be/);
+  bad(Array.from({ length: 101 }, () => ({ kind: 'fact', text: 'x' })), /at most 100/);
+});
+
+test('recordEntries: one commit for both files, existing text kept, retried when someone commits in between', async () => {
+  const { gh, ann, ben, space } = await setup();
+  await appendDecision(ann, space, { text: 'Old one', by: 'ann', date: '2026-11-28' });
+  const repo = gh.repos.get('ann-gh/board');
+  const head0 = repo.refs.get('refs/heads/main');
+  let raced = false;
+  const racy = Object.create(ann); // ben appends a decision right before our branch update
+  racy.patch = async (p, body) => {
+    if (!raced) { raced = true; await appendDecision(ben, space, { text: 'Meanwhile', by: 'ben', date: '2026-12-01' }); }
+    return ann.patch(p, body);
+  };
+  const entries = normalizeEntries([
+    { kind: 'decision', text: 'New one', by: 'ann', date: '2026-12-04' },
+    { kind: 'fact', text: 'A fact', date: '2026-12-05' },
+  ]);
+  const res = await recordEntries(racy, space, entries, { recordedBy: 'agent:ann' });
+  assert.ok(raced);
+  assert.deepEqual(res.paths, [DECISIONS, FACTS]);
+  const head = repo.objects.get(repo.refs.get('refs/heads/main'));
+  assert.equal(repo.refs.get('refs/heads/main'), res.commit);
+  assert.notEqual(head.parents[0], head0, 'rebuilt on top of ben\'s commit');
+  assert.deepEqual(decisionLines((await readDoc(ann, space, DECISIONS)).text).map((l) => l.replace(/ · .*$/, '')), [
+    '- **2026-11-28** ann: Old one', '- **2026-12-01** ben: Meanwhile', '- **2026-12-04** ann: New one. (No reason given.)',
+  ]);
+  assert.equal((await readDoc(ann, space, FACTS)).text, `${FACTS_HEADER}- **2026-12-05** A fact · recorded by agent:ann\n`);
+  await assert.rejects(recordEntries(ann, space, []), /Nothing to record/);
 });
 
 test('markdown: structure renders, everything else is escaped, only safe links', () => {

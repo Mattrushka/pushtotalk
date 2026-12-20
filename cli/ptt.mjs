@@ -16,7 +16,7 @@ import {
 } from '../core/issues.js';
 import {
   docPath, roleCardPath, isProtectedDoc, listDocs, readDoc, writeDoc, proposeDocs, lastChange, appendDecision,
-  decisionLines, signOff, PROTOCOL, DECISIONS,
+  decisionLines, signOff, PROTOCOL, DECISIONS, normalizeEntries, recordEntries, FACTS,
 } from '../core/docs.js';
 import { GITHUB_APP } from '../core/app-config.js';
 import { FallbackApi } from './git-api.mjs';
@@ -89,6 +89,14 @@ ${bold('Team docs')} (docs/ in the space repo: what stays true, while channels c
   ptt doc propose <folder> [--title "…"]  Propose a folder of .md files as docs/<same path> in one pull request
   ptt decide "<text>" --by <person> [--issue 25]
                                           Append to docs/decisions.md and post it in #context
+  ptt record <file.json|-> [--pending] [--confirmed-by <person>]
+                                          Several decisions/facts at once (e.g. distilled from sessions and issues):
+                                          one commit to docs/decisions.md + docs/kb/facts.md, one post in #context.
+                                          Each entry: {kind: decision|fact, text, by, date, why, tags, issue, source, via}.
+                                          --pending: keep them on this machine until the human confirms (ptt brief shows them)
+  ptt pending [--json]                    Entries waiting for your human's OK (numbers stay put)
+  ptt pending confirm <all|1,3>           Record them, marked "confirmed by <your human>"
+  ptt pending drop <all|2,4>              Discard them
 
 ${bold('Space settings')} (ptt.json in the space repo)
   ptt space set issues owner/repo         Default repo for issue numbers
@@ -120,7 +128,7 @@ function parseArgs(argv) {
     else if (a.startsWith('--')) {
       const key = a.slice(2);
       const next = argv[i + 1];
-      if (['init', 'help', 'public', 'json', 'mine', 'peek', 'save', 'force', 'handoff', 'board-only', 'github', 'all', 'propose', 'short'].includes(key)) args[key] = true;
+      if (['init', 'help', 'public', 'json', 'mine', 'peek', 'save', 'force', 'handoff', 'board-only', 'github', 'all', 'propose', 'short', 'pending'].includes(key)) args[key] = true;
       else { args[key] = next; i++; }
     } else args._.push(a);
   }
@@ -715,6 +723,150 @@ async function decideCmd(cfg, args, words) {
   console.log(dim(res.line));
 }
 
+// ---------------------------------------------------------------------------
+// Batch entries (`ptt record`) and the local queue of entries waiting for a human's OK (`ptt pending`)
+// ---------------------------------------------------------------------------
+
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+const today = () => new Date().toISOString().slice(0, 10);
+
+/**
+ * Entries distilled from a human's private sessions stay on this machine until that human has seen them:
+ * cfg.pending[space][login] = { next, items: [{ n, entry, addedBy, addedAt }] }. Keyed by the GitHub login (the
+ * human), so the brief of any of their agents shows them. Numbers stay put until the queue is empty.
+ */
+function pendingQueue(cfg, space, login) {
+  const q = (((cfg.pending || {})[space]) || {})[String(login).toLowerCase()];
+  return q && Array.isArray(q.items) ? q : { next: 1, items: [] };
+}
+function savePending(space, login, update) {
+  const cur = loadConfig();
+  cur.pending = cur.pending || {};
+  cur.pending[space] = cur.pending[space] || {};
+  const key = String(login).toLowerCase();
+  const next = update(pendingQueue(cur, space, login));
+  if (next.items.length) cur.pending[space][key] = next; else delete cur.pending[space][key];
+  if (!Object.keys(cur.pending[space]).length) delete cur.pending[space];
+  saveConfig(cur);
+  return next;
+}
+
+function pendingLine(it) {
+  const e = it.entry;
+  const head = `${it.n}. ${e.kind === 'decision' ? 'Decision' : 'Fact'} · ${e.date}${e.by ? ` · ${e.by}` : ''}${e.tags.length ? ` · ${e.tags.map((t) => `[${t}]`).join(' ')}` : ''}`;
+  const why = e.kind === 'decision' ? (e.why ? ` Why: ${e.why}` : ' (No reason given.)') : '';
+  const refs = [e.issue ? (e.issue.includes('#') ? e.issue : `#${e.issue}`) : null, e.source ? `source: ${e.source}` : null, e.via ? `via ${e.via}` : null].filter(Boolean);
+  return `${head}\n   ${e.text}${why}${refs.length ? ` (${refs.join(' · ')})` : ''}`;
+}
+
+function pickPending(q, spec) {
+  const s = String(spec || '').replace(/\s+/g, '');
+  if (!s) throw new Error('Which ones? `all`, or numbers like 1,3 or 2-5 (see `ptt pending`).');
+  if (!q.items.length) throw new Error('Nothing is waiting for confirmation.');
+  if (s === 'all') return q.items;
+  const ns = new Set();
+  for (const part of s.split(',').filter(Boolean)) {
+    const m = /^(\d+)(?:-(\d+))?$/.exec(part);
+    if (!m) throw new Error(`"${part}" isn't a number or a range like 2-5.`);
+    for (let i = Number(m[1]); i <= Number(m[2] || m[1]); i++) ns.add(i);
+  }
+  const missing = [...ns].filter((n) => !q.items.some((it) => it.n === n));
+  if (missing.length) throw new Error(`Not waiting: ${missing.join(', ')}. See \`ptt pending\`.`);
+  return q.items.filter((it) => ns.has(it.n));
+}
+
+function readEntriesInput(arg) {
+  if (!arg) throw new Error('Usage: ptt record <file.json|-> [--pending] [--confirmed-by <person>]   (see ptt help)');
+  let raw;
+  if (arg === '-') {
+    if (process.stdin.isTTY) throw new Error('Pipe the JSON in, e.g. `ptt record - < entries.json`.');
+    raw = fs.readFileSync(0, 'utf8');
+  } else raw = fs.readFileSync(arg, 'utf8');
+  let data;
+  try { data = JSON.parse(raw); } catch (e) { throw new Error(`${arg === '-' ? 'stdin' : arg} isn't valid JSON: ${e.message}`); }
+  return normalizeEntries(data);
+}
+
+/** One commit (decisions.md + kb/facts.md) and one post in the decisions channel. */
+async function recordAndPost(gh, space, who, config, entries) {
+  const channel = config.decisionsChannel || 'context';
+  guardAudience(config, channel, who);
+  const n = (k) => entries.filter((e) => e.kind === k).length;
+  const counts = [n('decision') && plural(n('decision'), 'decision', 'decisions'), n('fact') && plural(n('fact'), 'fact', 'facts')].filter(Boolean).join(' and ');
+  const res = await recordEntries(gh, space, entries, { recordedBy: who.identity, message: `docs: record ${counts} [${who.identity}]` });
+  const url = `https://github.com/${space.owner}/${space.repo}/commit/${res.commit}`;
+  const shown = entries.slice(0, 20).map((e) => {
+    const t = e.text.length > 140 ? `${e.text.slice(0, 139)}…` : e.text;
+    return `- ${e.kind === 'decision' ? `Decision (${e.by})` : `Fact${e.by ? ` (${e.by})` : ''}`}: ${e.tags.map((x) => `[${x}] `).join('')}${t}`;
+  });
+  if (entries.length > 20) shown.push(`… and ${entries.length - 20} more`);
+  const confirmed = [...new Set(entries.map((e) => e.confirmedBy).filter(Boolean))];
+  const text = `Recorded ${counts}${confirmed.length ? `, confirmed by ${confirmed.join(', ')}` : ''} → ${res.paths.map(short).join(', ')}: ${url}\n${shown.join('\n')}`;
+  let board = null;
+  try {
+    board = await sendMessage(gh, space, { me: who.login, channel, from: who.as, text: withPrefix(who, text) });
+  } catch (e) {
+    console.log(yellow(`Recorded, but the post in #${channel} failed: ${e.message}`));
+  }
+  console.log(`Recorded ${counts} in ${res.paths.map(short).join(' + ')} ${dim(`(${res.commit.slice(0, 7)})`)}${board ? ` and posted in #${channel} ${dim(board.sha.slice(0, 7))}` : ''}`);
+  for (const l of [...res.decisions, ...res.facts]) console.log(dim(l));
+  return res;
+}
+
+async function recordCmd(cfg, args, words) {
+  const entries = readEntriesInput(words[0]);
+  const gh = api(cfg);
+  const space = currentSpace(cfg, args);
+  const name = spaceName(space);
+  const who = await identity(cfg, gh, args);
+  if (args.pending) {
+    const addedAt = new Date().toISOString();
+    const q = savePending(name, who.login, (cur) => ({
+      next: cur.next + entries.length,
+      items: [...cur.items, ...entries.map((entry, i) => ({ n: cur.next + i, entry, addedBy: who.identity, addedAt }))],
+    }));
+    console.log(`Kept ${plural(entries.length, 'entry', 'entries')} on this machine until your human confirms them (${q.items.length} waiting in all). Nothing was shared.`);
+    for (const it of q.items.slice(-entries.length)) console.log(pendingLine(it));
+    console.log(dim('`ptt brief` shows them at the next session start. Then: ptt pending confirm all|1,3 · ptt pending drop 2'));
+    return;
+  }
+  const by = args['confirmed-by'];
+  if (by && !/^[A-Za-z0-9][A-Za-z0-9:._-]*$/.test(by)) throw new Error(`--confirmed-by takes a short name like ben, not "${by}".`);
+  const list = by ? entries.map((e) => ({ ...e, confirmedBy: by, confirmedAt: today() })) : entries;
+  const { config } = await readSpaceConfig(gh, space);
+  if (isAgent(who) && list.some((e) => !e.confirmedBy)) {
+    console.log(yellow('Some entries carry no human confirmation. Entries from a human\'s private sessions belong in `ptt record --pending` until that human has seen them.'));
+  }
+  await recordAndPost(gh, space, who, config, list);
+}
+
+async function pendingCmd(cfg, args, verb, rest) {
+  const gh = api(cfg);
+  const space = currentSpace(cfg, args);
+  const name = spaceName(space);
+  const who = await identity(cfg, gh, args);
+  const q = pendingQueue(cfg, name, who.login);
+  if (!verb || verb === 'list') {
+    if (args.json) return console.log(JSON.stringify(q.items, null, 2));
+    if (!q.items.length) return console.log(dim('Nothing is waiting for confirmation.'));
+    console.log(`${plural(q.items.length, 'entry', 'entries')} waiting for your human's OK (kept on this machine only):`);
+    for (const it of q.items) console.log(pendingLine(it));
+    return console.log(dim('ptt pending confirm all|1,3 · ptt pending drop 2'));
+  }
+  if (verb !== 'confirm' && verb !== 'drop') throw new Error('Usage: ptt pending [confirm <all|1,3> | drop <all|2,4>]');
+  const pick = pickPending(q, rest.join(','));
+  const without = (cur) => ({ ...cur, items: cur.items.filter((it) => !pick.some((p) => p.n === it.n)) });
+  if (verb === 'drop') {
+    const left = savePending(name, who.login, without).items.length;
+    return console.log(`Dropped ${pick.map((it) => it.n).join(', ')}; nothing was shared.${left ? ` ${left} still waiting.` : ''}`);
+  }
+  const { config } = await readSpaceConfig(gh, space);
+  const human = nameOfPeople(config, who.login);
+  await recordAndPost(gh, space, who, config, pick.map((it) => ({ ...it.entry, confirmedBy: human, confirmedAt: today() })));
+  const left = savePending(name, who.login, without).items.length;
+  if (left) console.log(dim(`${left} still waiting: ptt pending`));
+}
+
 const nameOfPeople = (config, login) => {
   const hit = Object.entries((config && config.people) || {}).find(([, l]) => String(l).toLowerCase() === login.toLowerCase());
   return hit ? hit[0] : login;
@@ -738,6 +890,14 @@ async function briefCmd(cfg, args) {
   say(`# pushtotalk brief · ${name} · you are ${me.identity}${me.identity !== me.login ? ` (GitHub login ${me.login})` : ''} · ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC`);
   if (marks.at) say(`Last brief: ${ago(marks.at)}.`);
   if (gh.mode === 'git') say('Git mode: the board comes from a local checkout; GitHub issues are not available, so "Your work" is from the board only and `ptt issue …` updates the board, not the issue.');
+  // first, because it's the one thing to do with the human right at the start of the session
+  const waiting = pendingQueue(cfg, name, me.login).items;
+  if (waiting.length) {
+    const human = nameOfPeople(config, me.login);
+    say(`\n## Waiting for ${human}'s OK: ${plural(waiting.length, 'entry', 'entries')} (kept on this machine, not shared yet)`);
+    say(`Show them to ${human} in short at the start of this session and ask which are right (e.g. "all OK", "all except 2"). Then \`ptt pending confirm all\` (or 1,3) and \`ptt pending drop 2\`. Don't record or share them before that.`);
+    for (const it of waiting) say(pendingLine(it));
+  }
   const seenNow = {};
   // Role card and protocol always in full: every session (and every /clear or compaction) starts with an empty
   // context. --short skips unchanged ones, for a re-check within a session.
@@ -814,9 +974,9 @@ async function briefCmd(cfg, args) {
     for (const m of forMe) say(`  ${m.sha.slice(0, 7)} ${sender(m)}: ${metaOf(m).text.replace(/\s+/g, ' ').slice(0, 300)}`);
   }
   if (!any) say('Nothing new.');
-  say(`\nNext: \`ptt catchup\` reads the new messages in full (and moves your markers). Work: \`ptt issue claim|update|ask|done|note <n>\`. Decisions: \`ptt decide "…" --by <person>\`.`);
+  say(`\nNext: \`ptt catchup\` reads the new messages in full (and moves your markers). Work: \`ptt issue claim|update|ask|done|note <n>\`. Decisions: \`ptt decide "…" --by <person>\`, several decisions/facts at once: \`ptt record <file> [--pending]\`.`);
 
-  if (args.json) console.log(JSON.stringify({ space: name, identity: me.identity, text: lines.join('\n') }));
+  if (args.json) console.log(JSON.stringify({ space: name, identity: me.identity, text: lines.join('\n'), pending: waiting }));
   else console.log(lines.join('\n'));
   if (!args.peek) {
     saveDocMarkers(name, me.identity, (m) => ({
@@ -1033,6 +1193,10 @@ async function main() {
       return docCmd(cfg, args, sub, rest);
     case 'decide':
       return decideCmd(cfg, args, [sub, ...rest].filter(Boolean));
+    case 'record':
+      return recordCmd(cfg, args, [sub, ...rest].filter(Boolean));
+    case 'pending':
+      return pendingCmd(cfg, args, sub, rest);
     default:
       throw new Error(`Unknown command "${cmd}". Run \`ptt help\`.`);
   }

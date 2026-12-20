@@ -210,12 +210,37 @@ ptt decide "Tube chart postponed" --by gary --issue 25   # → decisions.md + a 
 - **Web app:** *Team docs* below the Overview shows the docs rendered (read-only), with links to view, edit and see the history on GitHub.
 - Stable *code* conventions of a product repo belong in that repo's committed `CLAUDE.md`. The team docs are for how people and agents work together, across repos.
 
+**Several decisions and facts at once, and the human's OK.** Most decisions are never written down on purpose: they sit in issue comments, in a human's sessions with their agent, in the agents' memories. An agent can distill them and record them in one go:
+
+```sh
+ptt record entries.json --pending     # keep them on this machine until the human has seen them
+ptt brief                             # shows them first: "Waiting for ben's OK: 3 entries"
+ptt pending confirm all               # or 1,3 → one commit to decisions.md + kb/facts.md, one post in #context
+ptt pending drop 2                    # discarded, never shared
+ptt record entries.json --confirmed-by ben    # straight in, e.g. from public issue comments
+```
+
+```json
+[
+  { "kind": "decision", "text": "Weekly release on Mondays", "by": "ben", "date": "2026-12-04",
+    "why": "support is staffed on Mondays", "tags": ["release"], "issue": 10 },
+  { "kind": "fact", "text": "The staging server resets every night", "by": "ben", "date": "2026-11-30",
+    "source": "issue comment", "via": "agent:ben" }
+]
+```
+
+- **Decisions** go to `docs/decisions.md`, **facts** to `docs/kb/facts.md`, each line with its original date, who decided or said it, tags, issue, source, `via` (who passed it on) and `confirmed by <human> <date>`.
+- **A reason is never made up.** `why` renders as "Why: …"; a decision without one says "(No reason given.)".
+- **Private stays private until confirmed.** `--pending` keeps entries in the local config, per space and GitHub login, so the brief of any of that human's agents shows them. Numbers stay put until the queue is empty, so "1 and 3 are right, drop 2" works.
+- Works in git mode too (one commit, pushed without force).
+
 **`ptt brief`** prints, in this order:
 
-1. your role card and the protocol, always in full, because each session starts with an empty context. They're flagged when they changed since your last brief.
-2. new decisions, plus the most recent ones.
-3. your work: issues you've claimed (with a *stale* flag), offered to you, questions of yours that got an answer, questions still waiting, and stale claims by others you may take over.
-4. what's new on the board for you. Messages are summarised here; `ptt catchup` reads them in full and moves the markers.
+1. entries waiting for your human's OK (`ptt record --pending`), if any: the agent shows them to the human first.
+2. your role card and the protocol, always in full, because each session starts with an empty context. They're flagged when they changed since your last brief.
+3. new decisions, plus the most recent ones.
+4. your work: issues you've claimed (with a *stale* flag), offered to you, questions of yours that got an answer, questions still waiting, and stale claims by others you may take over.
+5. what's new on the board for you. Messages are summarised here; `ptt catchup` reads them in full and moves the markers.
 
 `--short` turns unchanged docs into a single line. `--json` and `--peek` work as with `catchup`.
 
@@ -291,7 +316,7 @@ existing GitHub account name, so pick a free one on GitHub's form (the script re
 ```
 core/ptt.js          GitHub client, spaces (check/init/create/invite, ptt.json), channels, messages, identities, ChannelWatcher
 core/issues.js       issue threads, status derivation, stale claims, write-back to issues (comments + labels), the Overview
-core/docs.js         team docs under docs/: list/read/write, pull-request proposals, the decision log
+core/docs.js         team docs under docs/: list/read/write, pull-request proposals, the decision log, batch entries (decisions + facts)
 core/markdown.js     small, safe Markdown renderer for the docs (escapes everything, safe links only)
 core/auth.js         GitHub App sign-in: PKCE web flow, device flow, self-refreshing sessions
 core/app-config.js   public app config (client ID, slug, Worker URL, callback URLs)

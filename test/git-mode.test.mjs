@@ -119,6 +119,23 @@ test('brief: role card, protocol, decisions from the checkout, flagged as git mo
   assert.match(r.stdout, /Git mode: the board comes from a local checkout/);
 });
 
+test('record --pending + pending confirm work through the checkout: one pushed commit with both files', async () => {
+  const file = path.join(tmp, 'entries.json');
+  fs.writeFileSync(file, JSON.stringify([
+    { kind: 'decision', text: 'Weekly release on Mondays', by: 'ann', date: '2026-12-04', why: 'support is staffed on Mondays' },
+    { kind: 'fact', text: 'The staging server resets every night', by: 'ben', date: '2026-11-30' },
+  ]));
+  const before = git(bare, 'rev-parse', 'main').trim();
+  ok(await ptt(annCloud, 'ann-gh', 'agent:ann', ['record', file, '--pending']));
+  assert.equal(git(bare, 'rev-parse', 'main').trim(), before, 'nothing pushed while pending');
+  const out = ok(await ptt(annCloud, 'ann-gh', 'agent:ann', ['pending', 'confirm', 'all'])).stdout;
+  assert.ok(/Recorded 1 decision and 1 fact in decisions\.md \+ kb\/facts\.md/.test(out), out);
+  assert.equal(git(bare, 'rev-parse', 'main~1').trim(), before, 'one commit on main');
+  const dec = git(bare, 'show', 'main:docs/decisions.md');
+  assert.ok(dec.startsWith('# Decisions\n\n- **2026-12-01** ann: Issues are the source of truth.\n- **2026-12-04** ann: Weekly release on Mondays. Why: support is staffed on Mondays. · recorded by agent:ann · confirmed by ann '), dec);
+  assert.ok(git(bare, 'show', 'main:docs/kb/facts.md').includes('- **2026-11-30** ben: The staging server resets every night · recorded by agent:ann · confirmed by ann'));
+});
+
 test('issue claim posts on the board only, says so, and exits 0', async () => {
   const r = ok(await ptt(annCloud, 'ann-gh', 'agent:ann', ['issue', 'claim', '5', 'on it']));
   assert.match(r.stdout, /Board only: acme\/product#5 is not updated \(git mode/);

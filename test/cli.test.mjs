@@ -172,6 +172,65 @@ test('doc write: read first, refused after someone else changed it; protected do
   assert.ok(/protocol\.md[\s\S]*agents\/ann\.md[\s\S]*decisions\.md[\s\S]*kb\/deploy\.md/.test(list), list);
 });
 
+test('record --pending keeps distilled entries local; brief shows them first; confirm records them in one commit + one post', async () => {
+  const entries = [
+    { kind: 'decision', text: 'Weekly release on Mondays', by: 'ann', date: '2026-12-04', why: 'support is staffed on Mondays', tags: ['release'], issue: 2 },
+    { kind: 'decision', text: 'Changelog stays in English only', by: 'ann', date: '2026-11-27', source: "Ann's session" },
+    { kind: 'fact', text: 'The staging server resets every night', by: 'ben', date: '2026-11-30', tags: ['release'], via: 'agent:ben' },
+  ];
+  const bad = await ptt('ann-gh/agent:ann', ['record', '-', '--pending'], { input: JSON.stringify([{ kind: 'decision', text: 'No by' }]) });
+  assert.notEqual(bad.code, 0);
+  assert.ok(/Entry 1: a decision needs "by"/.test(bad.stderr), bad.stderr);
+
+  const before = (await readDoc(annApi, space, DECISIONS)).text;
+  const head = () => gh.repos.get('ann-gh/board').refs.get('refs/heads/main');
+  const head0 = head();
+  const kept = ok(await ptt('ann-gh/agent:ann', ['record', '-', '--pending'], { input: JSON.stringify(entries) }));
+  assert.ok(/Kept 3 entries on this machine/.test(kept) && /Nothing was shared/.test(kept), kept);
+  assert.equal(head(), head0, 'nothing committed while pending');
+
+  const brief = ok(await ptt('ann-gh/agent:ann', ['brief', '--peek']));
+  const at = brief.indexOf("## Waiting for ann's OK: 3 entries");
+  assert.ok(at > 0 && at < brief.indexOf('## Your role card'), 'the queue comes before the rules');
+  assert.ok(brief.includes('1. Decision · 2026-12-04 · ann · [release]\n   Weekly release on Mondays Why: support is staffed on Mondays (#2)'), brief);
+  assert.ok(brief.includes("2. Decision · 2026-11-27 · ann\n   Changelog stays in English only (No reason given.) (source: Ann's session)"), brief);
+  assert.ok(brief.includes('3. Fact · 2026-11-30 · ben · [release]\n   The staging server resets every night (via agent:ben)'), brief);
+
+  assert.ok(/Dropped 2; nothing was shared\. 2 still waiting/.test(ok(await ptt('ann-gh/agent:ann', ['pending', 'drop', '2']))));
+  const missing = await ptt('ann-gh/agent:ann', ['pending', 'confirm', '2']);
+  assert.ok(/Not waiting: 2/.test(missing.stderr), 'numbers stay put: 2 is gone, 1 and 3 keep theirs');
+  const listed = ok(await ptt('ann-gh/agent:ann', ['pending']));
+  assert.ok(/^1\. Decision/m.test(listed) && /^3\. Fact/m.test(listed) && !/^2\./m.test(listed), listed);
+
+  const done = ok(await ptt('ann-gh/agent:ann', ['pending', 'confirm', 'all']));
+  assert.ok(/Recorded 1 decision and 1 fact in decisions\.md \+ kb\/facts\.md/.test(done), done);
+  const repo = gh.repos.get('ann-gh/board');
+  assert.equal(repo.objects.get(head()).parents[0], head0, 'one commit for both files');
+  const dec = (await readDoc(annApi, space, DECISIONS)).text;
+  assert.ok(dec.startsWith(before), 'existing decisions are kept as they were');
+  assert.ok(dec.endsWith(`- **2026-12-04** ann: [release] Weekly release on Mondays. Why: support is staffed on Mondays. · #2 · recorded by agent:ann · confirmed by ann ${new Date().toISOString().slice(0, 10)}\n`), dec);
+  const facts = (await readDoc(annApi, space, 'kb/facts.md')).text;
+  assert.ok(facts.startsWith('# Facts\n'));
+  assert.ok(facts.includes('- **2026-11-30** ben: [release] The staging server resets every night · via agent:ben · recorded by agent:ann · confirmed by ann'), facts);
+  const { messages } = await new ChannelWatcher(annApi, space, 'context').poll();
+  const posts = messages.filter((m) => /Recorded 1 decision and 1 fact, confirmed by ann/.test(m.text));
+  assert.equal(posts.length, 1, 'one post for the batch');
+  assert.ok(posts[0].text.includes('- Decision (ann): [release] Weekly release on Mondays') && posts[0].text.includes('/commit/'), posts[0].text);
+
+  assert.ok(/Nothing is waiting/.test(ok(await ptt('ann-gh/agent:ann', ['pending']))));
+  assert.ok(!ok(await ptt('ann-gh/agent:ann', ['brief', '--peek'])).includes('## Waiting for'));
+});
+
+test('record without --pending: straight in (e.g. from public issue comments), with or without --confirmed-by', async () => {
+  const input = JSON.stringify({ entries: [{ kind: 'decision', text: 'No dark mode for now', by: 'ben', date: '2026-12-03', why: "the palette isn't final", issue: 1 }] });
+  const out = ok(await ptt('ben-gh/agent:ben', ['record', '-', '--confirmed-by', 'ben'], { input }));
+  assert.ok(/Recorded 1 decision in decisions\.md/.test(out) && !/no human confirmation/.test(out), out);
+  const unconfirmed = ok(await ptt('ben-gh/agent:ben', ['record', '-'], { input: JSON.stringify([{ kind: 'fact', text: 'Deploys are manual' }]) }));
+  assert.ok(/carry no human confirmation/.test(unconfirmed), 'an agent is reminded of --pending');
+  const facts = (await readDoc(annApi, space, 'kb/facts.md')).text;
+  assert.ok(/- \*\*\d{4}-\d\d-\d\d\*\* Deploys are manual · recorded by agent:ben\n$/.test(facts), facts);
+});
+
 // ---------------------------------------------------------------------------
 
 let failed = 0;

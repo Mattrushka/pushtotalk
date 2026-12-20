@@ -150,11 +150,127 @@ export const DECISIONS_HEADER = '# Decisions\n\n'
 /** The entries of decisions.md: lines starting with "- ". */
 export const decisionLines = (text) => String(text || '').split('\n').filter((l) => /^- /.test(l));
 
-/** "- **2026-12-01** gary: text · #25 · [board](link) · recorded by agent:gary" */
-export function decisionLine({ text, by, date, issue = null, link = null, recordedBy = null }) {
-  const refs = [issue ? `#${String(issue).replace(/^#/, '')}` : null, link ? `[board](${link})` : null,
-    recordedBy && recordedBy.toLowerCase() !== String(by).toLowerCase() ? `recorded by ${recordedBy}` : null].filter(Boolean);
-  return `- **${date}** ${by}: ${String(text).replace(/\s*\n\s*/g, ' ').trim()}${refs.length ? ` · ${refs.join(' · ')}` : ''}`;
+const oneLine = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+const endStop = (s) => (/[.!?:)]$/.test(s) ? s : `${s}.`);
+const issueRef = (issue) => (String(issue).includes('#') ? String(issue) : `#${String(issue).replace(/^#/, '')}`);
+
+/**
+ * "- **2026-12-01** ben: [release] text. Why: reason. · #25 · source: … · via agent:x · [board](link) · recorded by
+ * agent:ben · confirmed by ann 2026-12-20". `by` is optional (facts); `why` only renders when given: a string adds
+ * "Why: …", null adds "(No reason given.)" — reasons are never made up, so a decision without one says so.
+ */
+export function decisionLine({
+  text, by = null, date, issue = null, link = null, recordedBy = null,
+  tags = [], why, source = null, via = null, confirmedBy = null, confirmedAt = null,
+}) {
+  let body = oneLine(text);
+  if (why !== undefined) body = `${endStop(body)} ${why ? `Why: ${endStop(oneLine(why))}` : '(No reason given.)'}`;
+  const refs = [
+    issue ? issueRef(issue) : null,
+    source ? `source: ${oneLine(source)}` : null,
+    via ? `via ${via}` : null,
+    link ? `[board](${link})` : null,
+    recordedBy && (!by || recordedBy.toLowerCase() !== String(by).toLowerCase()) ? `recorded by ${recordedBy}` : null,
+    confirmedBy ? `confirmed by ${confirmedBy}${confirmedAt ? ` ${confirmedAt}` : ''}` : null,
+  ].filter(Boolean);
+  const tagText = (tags || []).length ? `${tags.map((t) => `[${t}]`).join(' ')} ` : '';
+  return `- **${date}** ${by ? `${by}: ` : ''}${tagText}${body}${refs.length ? ` · ${refs.join(' · ')}` : ''}`;
+}
+
+// ---------------------------------------------------------------------------
+// Batch entries: decisions and facts distilled from sessions, issues and the board (`ptt record`)
+// ---------------------------------------------------------------------------
+
+export const FACTS = 'docs/kb/facts.md';
+export const FACTS_HEADER = '# Facts\n\n'
+  + 'Worth knowing across repos and people: who said it, when, where it came from, who confirmed it. Newest at the bottom.\n'
+  + 'Add with `ptt record`; to correct a fact, record a new one that says so.\n\n';
+export const MAX_ENTRIES = 100;
+const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9:._-]*$/;
+
+/**
+ * Validates a batch: a JSON array (or { entries: [...] }) of
+ *   { kind: "decision"|"fact", text, by, date: "YYYY-MM-DD", why, tags: ["release"], issue: 10, source, via: "agent:x",
+ *     confirmedBy, confirmedAt }
+ * A decision needs `by` (who decided). A missing `why` stays missing ("(No reason given.)"), never invented.
+ * Returns normalised entries; throws with the entry's number on the first problem.
+ */
+export function normalizeEntries(input, { today = new Date().toISOString().slice(0, 10) } = {}) {
+  const list = Array.isArray(input) ? input : input && Array.isArray(input.entries) ? input.entries : null;
+  if (!list) throw new Error('Expected a JSON array of entries, or { "entries": [ … ] }.');
+  if (!list.length) throw new Error('No entries.');
+  if (list.length > MAX_ENTRIES) throw new Error(`${list.length} entries; at most ${MAX_ENTRIES} at once.`);
+  return list.map((e, i) => {
+    const fail = (msg) => { throw new Error(`Entry ${i + 1}: ${msg}`); };
+    if (!e || typeof e !== 'object' || Array.isArray(e)) fail('not an object.');
+    const kind = String(e.kind || '').toLowerCase();
+    if (kind !== 'decision' && kind !== 'fact') fail('"kind" must be "decision" or "fact".');
+    const text = oneLine(e.text);
+    if (!text) fail('"text" is empty.');
+    const by = e.by ? oneLine(e.by) : null;
+    if (kind === 'decision' && !by) fail('a decision needs "by": who decided (e.g. "ben").');
+    const name = (v, field) => { if (v && !NAME_RE.test(v)) fail(`"${field}" should be a short name like ben or agent:ben, not "${v}".`); return v || null; };
+    const date = e.date ? String(e.date).trim() : today;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) fail(`"date" should be YYYY-MM-DD, not "${date}".`);
+    const tags = (Array.isArray(e.tags) ? e.tags : e.tags ? [e.tags] : []).map((t) => String(t).trim().toLowerCase().replace(/^\[|\]$/g, ''));
+    for (const t of tags) if (!/^[a-z0-9][a-z0-9-]*$/.test(t)) fail(`tag "${t}": lowercase letters, digits and dashes only.`);
+    const issue = e.issue == null || e.issue === '' ? null : String(e.issue).trim().replace(/^#/, '');
+    if (issue && !/^([\w.-]+\/[\w.-]+#)?\d+$/.test(issue)) fail(`"issue" should be a number or owner/repo#n, not "${e.issue}".`);
+    const confirmedAt = e.confirmedAt ? String(e.confirmedAt).trim() : null;
+    if (confirmedAt && !/^\d{4}-\d{2}-\d{2}$/.test(confirmedAt)) fail('"confirmedAt" should be YYYY-MM-DD.');
+    return {
+      kind, text, by: name(by, 'by'), date, tags: [...new Set(tags)], issue,
+      why: e.why == null || oneLine(e.why) === '' ? null : oneLine(e.why),
+      source: e.source ? oneLine(e.source) : null,
+      via: name(e.via ? oneLine(e.via) : null, 'via'),
+      confirmedBy: name(e.confirmedBy ? oneLine(e.confirmedBy) : null, 'confirmedBy'),
+      confirmedAt,
+    };
+  });
+}
+
+/** The line an entry becomes (decisions render their reason, or that none was given). */
+export const entryLine = (e, { recordedBy = null } = {}) => decisionLine({ ...e, why: e.kind === 'decision' ? e.why : undefined, recordedBy });
+
+/**
+ * Appends entries to docs/decisions.md and docs/kb/facts.md (created with a header when missing) in ONE commit on the
+ * default branch: read both at the head, append, commit, fast-forward the branch. If someone else committed in
+ * between, it reads again and retries. Existing text is kept as it is. Returns { commit, decisions, facts, paths }.
+ */
+export async function recordEntries(api, space, entries, { recordedBy = null, message } = {}) {
+  const base = repoPath(space);
+  const lines = { decision: [], fact: [] };
+  for (const e of entries) lines[e.kind].push(entryLine(e, { recordedBy }));
+  const targets = [
+    { path: DECISIONS, header: DECISIONS_HEADER, add: lines.decision },
+    { path: FACTS, header: FACTS_HEADER, add: lines.fact },
+  ].filter((t) => t.add.length);
+  if (!targets.length) throw new Error('Nothing to record.');
+  const counts = [lines.decision.length && `${lines.decision.length} decision${lines.decision.length === 1 ? '' : 's'}`,
+    lines.fact.length && `${lines.fact.length} fact${lines.fact.length === 1 ? '' : 's'}`].filter(Boolean).join(' and ');
+  const branch = (await api.get(base)).default_branch;
+  for (let attempt = 0; ; attempt++) {
+    const head = (await api.get(`${base}/git/ref/heads/${encodeURIComponent(branch)}`)).object.sha;
+    const commit = await api.get(`${base}/git/commits/${head}`);
+    const tree = await api.get(`${base}/git/trees/${head}?recursive=1`);
+    const blobOf = new Map((tree.tree || []).filter((t) => t.type === 'blob').map((t) => [t.path, t.sha]));
+    const entriesOut = [];
+    for (const t of targets) {
+      const cur = blobOf.has(t.path) ? decode((await api.get(`${base}/git/blobs/${blobOf.get(t.path)}`)).content || '') : null;
+      const text = `${cur === null ? t.header : cur.replace(/\s*$/, '\n')}${t.add.join('\n')}\n`;
+      const blob = await api.post(`${base}/git/blobs`, { content: utf8ToBase64(text), encoding: 'base64' });
+      entriesOut.push({ path: t.path, mode: '100644', type: 'blob', sha: blob.sha });
+    }
+    const newTree = await api.post(`${base}/git/trees`, { base_tree: commit.tree.sha, tree: entriesOut });
+    const next = await api.post(`${base}/git/commits`, { message: message || `docs: record ${counts}`, tree: newTree.sha, parents: [head] });
+    try {
+      await api.patch(`${base}/git/refs/heads/${encodeURIComponent(branch)}`, { sha: next.sha, force: false });
+    } catch (e) {
+      if ((e.status === 422 || e.status === 409) && attempt < 2) continue; // someone committed meanwhile: read again
+      throw e;
+    }
+    return { commit: next.sha, decisions: lines.decision, facts: lines.fact, paths: targets.map((t) => t.path), counts };
+  }
 }
 
 /** Appends a decision to docs/decisions.md (creates it), retrying once if someone else appended meanwhile. */
@@ -162,7 +278,7 @@ export async function appendDecision(api, space, entry, { message } = {}) {
   const line = decisionLine(entry);
   for (let attempt = 0; ; attempt++) {
     const cur = await readDoc(api, space, DECISIONS);
-    const text = `${(cur ? cur.text : DECISIONS_HEADER).replace(/\s*$/, '\n')}${line}\n`;
+    const text = `${cur ? cur.text.replace(/\s*$/, '\n') : DECISIONS_HEADER}${line}\n`;
     try {
       const res = await writeDoc(api, space, DECISIONS, text, {
         sha: cur ? cur.sha : null, message: message || `docs: decision by ${entry.by} — ${String(entry.text).slice(0, 60)}`,
