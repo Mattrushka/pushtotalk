@@ -982,7 +982,7 @@ async function briefCmd(cfg, args) {
   if (held.length) {
     const holds = [...new Set(held.map((it) => it.ok.hold))];
     say(`\n## OK'd, held back: ${plural(held.length, 'entry', 'entries')} (kept on this machine, not shared yet)`);
-    say(`${human} already confirmed these; don't ask again. Record them with \`ptt pending confirm ${held.map((it) => it.n).join(',')}\` once this is true: ${holds.join('; ')}. Check it first; if it is, record them and tell ${human}.`);
+    say(`${human} already confirmed these; don't ask again. They're held ${holds.join('; ')}. Check whether that's the case now; if so, record them with \`ptt pending confirm ${held.map((it) => it.n).join(',')}\` and tell ${human}.`);
     for (const it of held) say(pendingLine(it, ctx));
   }
   // entries others recorded about this agent's human: "· waiting for <human>" in decisions.md / kb/facts.md

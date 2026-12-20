@@ -250,7 +250,7 @@ test('pending confirm --hold keeps the OK locally; the brief stops asking; recor
   assert.ok(brief.includes("## Waiting for ann's OK: 1 entry") && brief.includes('Beta testers get a discount'), brief);
   const at = brief.indexOf("## OK'd, held back: 1 entry");
   assert.ok(at > 0 && brief.indexOf('Feature freeze in December') > at, brief);
-  assert.ok(brief.includes(`don't ask again. Record them with \`ptt pending confirm ${a}\` once this is true: until PR #9 is merged`), brief);
+  assert.ok(brief.includes(`don't ask again. They're held until PR #9 is merged. Check whether that's the case now; if so, record them with \`ptt pending confirm ${a}\``), brief);
   assert.ok(brief.includes(`✓ OK'd by ann ${new Date().toISOString().slice(0, 10)}, held until PR #9 is merged`), brief);
 
   ok(await ptt('ann-gh/agent:ann', ['pending', 'confirm', String(a)]));
