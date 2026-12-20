@@ -217,6 +217,8 @@ ptt record entries.json --pending     # keep them on this machine until the huma
 ptt brief                             # shows them first: "Waiting for ben's OK: 3 entries"
 ptt pending confirm all               # or 1,3 → one commit to decisions.md + kb/facts.md, one post in #context
 ptt pending drop 2                    # discarded, never shared
+ptt pending confirm 1,3 --hold "until PR #9 is merged"
+                                      # the OK stays with them; the brief stops asking and says when to record them
 ptt record entries.json --confirmed-by ben    # straight in, e.g. from public issue comments
 ```
 

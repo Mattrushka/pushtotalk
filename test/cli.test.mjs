@@ -231,6 +231,34 @@ test('record without --pending: straight in (e.g. from public issue comments), w
   assert.ok(/- \*\*\d{4}-\d\d-\d\d\*\* Deploys are manual · recorded by agent:ben\n$/.test(facts), facts);
 });
 
+test('pending confirm --hold keeps the OK locally; the brief stops asking; recording later keeps the OK date', async () => {
+  const entries = [
+    { kind: 'decision', text: 'Feature freeze in December', by: 'ann', date: '2026-12-01' },
+    { kind: 'decision', text: 'Beta testers get a discount', by: 'ann', date: '2026-12-02' },
+  ];
+  ok(await ptt('ann-gh/agent:ann', ['record', '-', '--pending'], { input: JSON.stringify(entries) }));
+  const listed = ok(await ptt('ann-gh/agent:ann', ['pending', '--json']));
+  const [a, b] = JSON.parse(listed).map((it) => it.n);
+  assert.match((await ptt('ann-gh/agent:ann', ['pending', 'confirm', String(a), '--hold', ' '])).stderr, /Held until when/);
+  const head = () => gh.repos.get('ann-gh/board').refs.get('refs/heads/main');
+  const head0 = head();
+  const out = ok(await ptt('ann-gh/agent:ann', ['pending', 'confirm', String(a), '--hold', 'until PR #9 is merged']));
+  assert.ok(/ann's OK is kept with \d+, held until PR #9 is merged\. Nothing was shared/.test(out), out);
+  assert.equal(head(), head0, 'nothing committed');
+
+  const brief = ok(await ptt('ann-gh/agent:ann', ['brief', '--peek']));
+  assert.ok(brief.includes("## Waiting for ann's OK: 1 entry") && brief.includes('Beta testers get a discount'), brief);
+  const at = brief.indexOf("## OK'd, held back: 1 entry");
+  assert.ok(at > 0 && brief.indexOf('Feature freeze in December') > at, brief);
+  assert.ok(brief.includes(`don't ask again. Record them with \`ptt pending confirm ${a}\` once this is true: until PR #9 is merged`), brief);
+  assert.ok(brief.includes(`✓ OK'd by ann ${new Date().toISOString().slice(0, 10)}, held until PR #9 is merged`), brief);
+
+  ok(await ptt('ann-gh/agent:ann', ['pending', 'confirm', String(a)]));
+  assert.ok((await readDoc(annApi, space, DECISIONS)).text.includes(`Feature freeze in December. (No reason given.) · recorded by agent:ann · confirmed by ann ${new Date().toISOString().slice(0, 10)}\n`));
+  ok(await ptt('ann-gh/agent:ann', ['pending', 'drop', String(b)]));
+  assert.ok(/Nothing is waiting/.test(ok(await ptt('ann-gh/agent:ann', ['pending']))));
+});
+
 test('two-step: an entry about someone else waits for them; their brief shows it; they confirm or correct it', async () => {
   const date = new Date().toISOString().slice(0, 10);
   // from the first record test: ann confirmed ben's staging fact, so it waits for ben

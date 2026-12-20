@@ -98,6 +98,8 @@ ${bold('Team docs')} (docs/ in the space repo: what stays true, while channels c
   ptt pending [--json]                    Entries waiting for your human's OK (numbers stay put)
   ptt pending confirm <all|1,3>           Record them, marked "confirmed by <your human>"
   ptt pending drop <all|2,4>              Discard them
+  ptt pending confirm <ids> --hold "until PR #6 is merged"
+                                          Keep the human's OK with them, record them later without asking again
   ptt confirm <all|D12,F3>                Entries someone else recorded about you ("· waiting for <you>", listed by
                                           ptt brief): mark them "confirmed by <you>"
   ptt correct <D12|F3> "<what's right>" [--why "…"]
@@ -765,7 +767,8 @@ function pendingLine(it, { people = null, human = null } = {}) {
   const head = `${it.n}. ${e.kind === 'decision' ? 'Decision' : 'Fact'} · ${e.date}${e.by ? ` · ${e.by}` : ''}${e.tags.length ? ` · ${e.tags.map((t) => `[${t}]`).join(' ')}` : ''}`;
   const why = e.kind === 'decision' ? (e.why ? ` Why: ${e.why}` : ' (No reason given.)') : '';
   const refs = [e.issue ? (e.issue.includes('#') ? e.issue : `#${e.issue}`) : null, e.source ? `source: ${e.source}` : null, e.via ? `via ${e.via}` : null].filter(Boolean);
-  return `${head}\n   ${e.text}${why}${refs.length ? ` · ${refs.join(' · ')}` : ''}${waits ? `\n   → once confirmed, it also waits for ${waits}'s OK` : ''}`;
+  const ok = it.ok ? `\n   ✓ OK'd by ${it.ok.by} ${it.ok.at}, held ${it.ok.hold}` : '';
+  return `${head}\n   ${e.text}${why}${refs.length ? ` · ${refs.join(' · ')}` : ''}${ok}${waits ? `\n   → once ${it.ok ? 'recorded' : 'confirmed'}, it also waits for ${waits}'s OK` : ''}`;
 }
 
 function pickPending(q, spec) {
@@ -927,7 +930,15 @@ async function pendingCmd(cfg, args, verb, rest) {
   }
   const { config } = await readSpaceConfig(gh, space);
   const human = nameOfPeople(config, who.login);
-  await recordAndPost(gh, space, who, config, pick.map((it) => ({ ...it.entry, confirmedBy: human, confirmedAt: today() })));
+  if (args.hold !== undefined) {
+    // the human's OK, kept with the entries until they can go in (e.g. until a pull request on the same file is merged)
+    const hold = typeof args.hold === 'string' && args.hold.trim() ? args.hold.trim() : null;
+    if (!hold) throw new Error('Held until when? --hold "until PR #6 is merged"');
+    const ns = new Set(pick.map((it) => it.n));
+    savePending(name, who.login, (cur) => ({ ...cur, items: cur.items.map((it) => (ns.has(it.n) ? { ...it, ok: { by: human, at: today(), hold } } : it)) }));
+    return console.log(`${human}'s OK is kept with ${pick.map((it) => it.n).join(', ')}, held ${hold}. Nothing was shared. Record them later with \`ptt pending confirm ${pick.map((it) => it.n).join(',')}\`.`);
+  }
+  await recordAndPost(gh, space, who, config, pick.map((it) => ({ ...it.entry, confirmedBy: it.ok ? it.ok.by : human, confirmedAt: it.ok ? it.ok.at : today() })));
   const left = savePending(name, who.login, without).items.length;
   if (left) console.log(dim(`${left} still waiting: ptt pending`));
 }
@@ -958,10 +969,19 @@ async function briefCmd(cfg, args) {
   // first, because it's the one thing to do with the human right at the start of the session
   const waiting = pendingQueue(cfg, name, me.login).items;
   const human = nameOfPeople(config, me.login);
-  if (waiting.length) {
-    say(`\n## Waiting for ${human}'s OK: ${plural(waiting.length, 'entry', 'entries')} (kept on this machine, not shared yet)`);
+  const ctx = { people: Object.keys(config.people || {}), human };
+  const toAsk = waiting.filter((it) => !it.ok);
+  const held = waiting.filter((it) => it.ok);
+  if (toAsk.length) {
+    say(`\n## Waiting for ${human}'s OK: ${plural(toAsk.length, 'entry', 'entries')} (kept on this machine, not shared yet)`);
     say(`Show them to ${human} in short at the start of this session and ask which are right (e.g. "all OK", "all except 2"). Then \`ptt pending confirm all\` (or 1,3) and \`ptt pending drop 2\`. Don't record or share them before that.`);
-    for (const it of waiting) say(pendingLine(it, { people: Object.keys(config.people || {}), human }));
+    for (const it of toAsk) say(pendingLine(it, ctx));
+  }
+  if (held.length) {
+    const holds = [...new Set(held.map((it) => it.ok.hold))];
+    say(`\n## OK'd, held back: ${plural(held.length, 'entry', 'entries')} (kept on this machine, not shared yet)`);
+    say(`${human} already confirmed these; don't ask again. Record them with \`ptt pending confirm ${held.map((it) => it.n).join(',')}\` once this is true: ${holds.join('; ')}. Check it first; if it is, record them and tell ${human}.`);
+    for (const it of held) say(pendingLine(it, ctx));
   }
   // entries others recorded about this agent's human: "· waiting for <human>" in decisions.md / kb/facts.md
   let theirs = [];
