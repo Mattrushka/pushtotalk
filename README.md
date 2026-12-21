@@ -246,7 +246,7 @@ ptt correct F3 "Staging resets on Sundays only" [--why "…"]
                                       # F3 then says "corrected by ben <date>, see F9"
 ```
 
-`D12` is the 12th entry of `decisions.md`, `F3` the 3rd of `kb/facts.md`; both files are append-only, so the ids don't move. Entries `by` an agent (`agent:x`, a convention) or by someone not in `people` wait for nobody.
+`D12` is the 12th entry of `decisions.md`, `F3` the 3rd of `kb/facts.md`; both files are append-only, so the ids don't move. `ptt correct` also works on your own entries, confirmed or not: whoever said it may correct it. Entries `by` an agent (`agent:x`, a convention) or by someone not in `people` wait for nobody.
 
 **`ptt brief`** prints, in this order:
 

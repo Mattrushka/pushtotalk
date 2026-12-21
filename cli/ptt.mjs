@@ -103,7 +103,8 @@ ${bold('Team docs')} (docs/ in the space repo: what stays true, while channels c
   ptt confirm <all|D12,F3>                Entries someone else recorded about you ("· waiting for <you>", listed by
                                           ptt brief): mark them "confirmed by <you>"
   ptt correct <D12|F3> "<what's right>" [--why "…"]
-                                          Record the correction as a new entry; the old one says "corrected by <you>"
+                                          Record the correction as a new entry; the old one says "corrected by <you>".
+                                          Works on entries waiting for you and on your own entries
 
 ${bold('Space settings')} (ptt.json in the space repo)
   ptt space set issues owner/repo         Default repo for issue numbers

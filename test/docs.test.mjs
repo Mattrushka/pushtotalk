@@ -189,12 +189,19 @@ test('confirmEntries / correctEntry: one commit each, retried when someone commi
   await assert.rejects(confirmEntries(ben, space, 'all', { name: 'ben', date: '2026-12-21' }), /Nothing is waiting for ben/);
 
   await appendDecision(ann, space, { text: 'Logo in mint', by: 'ben', date: '2026-12-07', tags: ['brand'], waitingFor: 'ben' });
-  await assert.rejects(correctEntry(ben, space, 'D1', { text: 'x', name: 'ben', date: '2026-12-21' }), /D1 isn't waiting for ben/);
+  await assert.rejects(correctEntry(ann, space, 'D1', { text: 'x', name: 'ann', date: '2026-12-21' }), /D1 isn't waiting for ann and isn't ann's own entry/);
   const r = await correctEntry(ben, space, 'd3', { text: 'Logo in mint on dark, ink on light', name: 'ben', date: '2026-12-21', recordedBy: 'agent:ben' });
   assert.equal(r.id, 'D4');
   const lines = decisionLines((await readDoc(ann, space, DECISIONS)).text);
   assert.ok(lines[2].endsWith('Logo in mint · corrected by ben 2026-12-21, see D4'), lines[2]);
   assert.equal(lines[3], '- **2026-12-21** ben: [brand] Logo in mint on dark, ink on light. (No reason given.) · source: corrects D3 · recorded by agent:ben · confirmed by ben 2026-12-21');
+  // ben's own, already confirmed entry: he may correct it too, once
+  const own = await correctEntry(ben, space, 'D1', { text: 'Ship on Tuesdays', name: 'ben', date: '2026-12-22' });
+  assert.equal(own.id, 'D5');
+  const after = decisionLines((await readDoc(ann, space, DECISIONS)).text);
+  assert.ok(after[0].endsWith('confirmed by ben 2026-12-21 · corrected by ben 2026-12-22, see D5'), after[0]);
+  assert.ok(after[4].includes('ben: [release] [web] Ship on Tuesdays'), after[4]);
+  await assert.rejects(correctEntry(ben, space, 'D1', { text: 'again', name: 'ben', date: '2026-12-22' }), /isn't ben's own entry/, 'corrected already: correct the new one');
 });
 
 test('markdown: structure renders, everything else is escaped, only safe links', () => {

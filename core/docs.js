@@ -324,18 +324,22 @@ export function parseEntryId(id) {
 }
 
 /** Replaces " · waiting for <name>" on the n-th entry line with " · <status>". Throws if that entry isn't waiting for name. */
-export function setEntryStatus(text, n, name, status, id = `#${n}`) {
+export function setEntryStatus(text, n, name, status, id = `#${n}`, { own = false } = {}) {
   let seen = 0;
   let done = false;
   const lines = String(text || '').split('\n').map((l) => {
     if (!/^- /.test(l) || ++seen !== n) return l;
-    if (!waitRe(name).test(l)) throw new Error(`${id} isn't waiting for ${name}.`);
     done = true;
-    return l.replace(waitRe(name), ` · ${status}`);
+    if (waitRe(name).test(l)) return l.replace(waitRe(name), ` · ${status}`);
+    if (own && entryBy(l) === String(name).toLowerCase()) return `${l} · ${status}`; // their own entry
+    throw new Error(`${id} isn't waiting for ${name}${own ? ` and isn't ${name}'s own entry` : ''}.`);
   });
   if (!done) throw new Error(`There is no entry ${id}.`);
   return lines.join('\n');
 }
+
+/** Who an entry line says decided or said it ("- **2026-12-01** ben: …" → "ben"), lower case, or null. */
+const entryBy = (line) => { const m = /^- \*\*[\d-]+\*\* ([^:\s]+): /.exec(line); return m ? m[1].toLowerCase() : null; };
 
 /** `name` confirms entries waiting for them: one commit. ids = ["D12", "F3"] or "all". Returns { commit, lines }. */
 export async function confirmEntries(api, space, ids, { name, date, message }) {
@@ -359,19 +363,24 @@ export async function confirmEntries(api, space, ids, { name, date, message }) {
 }
 
 /**
- * `name` corrects an entry waiting for them: the correction becomes a new entry (same kind and tags, by name, confirmed
+ * `name` corrects an entry waiting for them, or one of their own: the correction becomes a new entry (same kind and tags, by name, confirmed
  * by name, "source: corrects D12"), and the old line says "corrected by <name> <date>, see D25". One commit.
  */
 export async function correctEntry(api, space, id, { text, why = null, name, date, recordedBy = null, message }) {
   const { letter, path, n } = parseEntryId(id);
   let result = null;
   const res = await commitAtHead(api, space, [path], (cur) => {
-    const old = waitingEntries({ D: letter === 'D' ? cur[path] : null, F: letter === 'F' ? cur[path] : null }, name).find((w) => w.n === n);
-    if (!old) throw new Error(`${letter}${n} isn't waiting for ${name}.`);
-    const tags = [...old.line.matchAll(/(?:^- \*\*[\d-]+\*\* (?:[^:\s]+: )?|\] )\[([a-z0-9-]+)\]/g)].map((m) => m[1]);
+    // an entry waiting for them, or one of their own (whoever said it may correct it)
+    const all = decisionLines(cur[path]);
+    const waiting = waitingEntries({ D: letter === 'D' ? cur[path] : null, F: letter === 'F' ? cur[path] : null }, name).find((w) => w.n === n);
+    const mine = all[n - 1] && entryBy(all[n - 1]) === String(name).toLowerCase() && !/ · corrected by /.test(all[n - 1]);
+    const old = waiting || (mine ? { kind: letter === 'D' ? 'decision' : 'fact', n, line: all[n - 1] } : null);
+    if (!old) throw new Error(`${letter}${n} isn't waiting for ${name} and isn't ${name}'s own entry.`);
+    const run = /^- \*\*[\d-]+\*\* (?:[^:\s]+: )?((?:\[[a-z0-9-]+\] )*)/.exec(old.line);
+    const tags = [...((run && run[1]) || '').matchAll(/\[([a-z0-9-]+)\]/g)].map((m) => m[1]);
     const [entry] = normalizeEntries([{ kind: old.kind, text, why, by: name, date, tags, source: `corrects ${letter}${n}`, confirmedBy: name, confirmedAt: date }], { today: date });
     const newId = `${letter}${decisionLines(cur[path]).length + 1}`;
-    const marked = setEntryStatus(cur[path], n, name, `corrected by ${name} ${date}, see ${newId}`, `${letter}${n}`);
+    const marked = setEntryStatus(cur[path], n, name, `corrected by ${name} ${date}, see ${newId}`, `${letter}${n}`, { own: true });
     const line = entryLine(entry, { recordedBy });
     result = { id: newId, line, old: old.line };
     return [{ path, text: `${marked.replace(/\s*$/, '\n')}${line}\n` }];
